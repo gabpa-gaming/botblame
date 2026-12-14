@@ -27,6 +27,7 @@ const WATCHED_FILES: [&str; 4] = ["queue.jsonl", "threads.jsonl", "pins.json", "
 
 struct Doc {
     text: String,
+    lang: String,
     version: i64,
     last_change: Instant,
 }
@@ -48,6 +49,7 @@ struct Server {
     inlay_refresh: bool,
     show_accepted: bool,
     pending_edits: HashMap<RequestId, Rc<Store>>,
+    shutting_down: bool,
 }
 
 pub fn run() -> Result<()> {
@@ -77,6 +79,7 @@ pub fn run() -> Result<()> {
         inlay_refresh,
         show_accepted,
         pending_edits: HashMap::new(),
+        shutting_down: false,
     };
     s.main_loop()?;
     drop(s);
@@ -91,12 +94,18 @@ impl Server {
         loop {
             select! {
                 recv(rx) -> msg => match msg {
-                    Ok(Message::Request(req)) => {
-                        if self.conn.handle_shutdown(&req)? {
-                            return Ok(());
-                        }
-                        self.on_request(req);
+                    Ok(Message::Request(req)) if req.method == "shutdown" => {
+                        // Answer, then wait for `exit`. (`Connection::handle_shutdown` fails on any
+                        // other message in between, e.g. the client's reply to our own requests,
+                        // which killed the server before the answer was flushed.)
+                        self.send(Response::new_ok(req.id, Value::Null));
+                        self.shutting_down = true;
                     }
+                    Ok(Message::Request(req)) if self.shutting_down => {
+                        self.send(Response::new_err(req.id, -32600, "server is shutting down".into()));
+                    }
+                    Ok(Message::Request(req)) => self.on_request(req),
+                    Ok(Message::Notification(n)) if n.method == "exit" => return Ok(()),
                     Ok(Message::Notification(n)) => self.on_notification(n),
                     Ok(Message::Response(r)) => self.on_response(r),
                     Err(_) => return Ok(()),
@@ -306,7 +315,8 @@ impl Server {
     fn capture(&mut self, uri: &str) {
         let Some((store, rel, _)) = self.blame_doc(uri) else { return };
         let text = self.docs[uri].text.clone();
-        let markers = comments::find_markers(&text);
+        let lang = self.docs[uri].lang.clone();
+        let markers = comments::find_markers(&text, &lang);
         if markers.is_empty() {
             return;
         }
@@ -336,8 +346,8 @@ impl Server {
             // Anchor: the next non-comment, non-blank line (else the previous code line).
             let anchor_idx = if m.whole_line {
                 (m.line + 1..lines.len())
-                    .find(|&i| !lines[i].trim().is_empty() && !comments::is_comment_line(lines[i]))
-                    .or_else(|| (0..m.line).rev().find(|&i| !lines[i].trim().is_empty() && !comments::is_comment_line(lines[i])))
+                    .find(|&i| !lines[i].trim().is_empty() && !comments::is_comment_line(lines[i], &lang))
+                    .or_else(|| (0..m.line).rev().find(|&i| !lines[i].trim().is_empty() && !comments::is_comment_line(lines[i], &lang)))
             } else {
                 Some(m.line)
             };
@@ -395,6 +405,7 @@ impl Server {
                 let td = &p["textDocument"];
                 self.docs.insert(uri.clone(), Doc {
                     text: td["text"].as_str().unwrap_or("").to_string(),
+                    lang: td["languageId"].as_str().unwrap_or("").to_string(),
                     version: td["version"].as_i64().unwrap_or(0),
                     last_change: Instant::now(),
                 });

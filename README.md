@@ -71,7 +71,16 @@ Classic Vim has no built-in LSP. `vim-lsp` or any other LSP client that can run 
 | Code actions | **Accept agent change**, **Revert agent change**, **Ask agent why**, **Pin lines (agent can't edit)**, **Unpin** |
 | Pause | `botblame pause [reason]` in a terminal denies every agent edit until `botblame resume` |
 
-Comment detection: `//`, `#`, `--`, `;` at the start of a line (after whitespace), trailing `//` and `#` comments, and single-line `/* … */`. `@agent` inside a string literal is ignored. Limits: a per-line scanner, so no multi-line strings or block comments, and a lone `'` counts as a quote only if it closes on the same line.
+Comment detection depends on the file's language (the editor's `languageId`), because capture deletes the comment from your buffer and must never cut code:
+
+| Language | Comments recognised |
+|---|---|
+| Python, shell, Ruby, Perl, YAML, TOML, Makefile, Dockerfile, Nix, R, PowerShell, Elixir, … | `#` at the start of a line, or trailing |
+| Lua, SQL, Haskell, Elm, Ada, VHDL | `--` at the start of a line, or trailing |
+| Lisp family, assembly, INI | `;` at the start of a line only |
+| everything else (Rust, C, C++, Go, JS/TS, Java, …) and unknown or plain-text files | `//` at the start of a line or trailing, and single-line `/* … */` |
+
+So `#define MAX 10 // @agent why?` in C only loses the trailing comment, a Python `x = a // b` is not a comment, and `#` never means a comment in Rust or JS. `@agent` inside a string literal is ignored, including Rust raw strings. Limits: a per-line scanner, so no multi-line strings or block comments, and a lone `'` counts as a quote only if it closes on the same line.
 
 Revert restores the exact text from before the agent wrote the selected lines. If you select only part of a change, the whole change is reverted (and you are told). A deletion next to the selection is restored too.
 
@@ -135,6 +144,7 @@ All git work goes through the `git` CLI with a private index (`.git/botblame/ind
 - Anchors (comments, threads, pins) are content-based. If the anchored text is rewritten, the item goes **stale**: `status` lists it, the editor shows nothing for it, and it never denies an edit.
 - If you commit after botblame started, lines you committed since in files the chain hasn't touched again show as uncommitted rather than old.
 - Gitignored files are not tracked.
+- Linked git worktrees: `.git/botblame/` is per worktree but `refs/botblame/live` lives in the shared ref store, so two worktrees of one repo would interleave a single chain. Use one worktree per repo for now.
 - Claude Code's transcript format may change; hover then falls back to the prompt only.
 
 ## Tests

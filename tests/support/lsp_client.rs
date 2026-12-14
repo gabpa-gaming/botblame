@@ -153,8 +153,12 @@ impl Client {
     }
 
     pub fn open(&mut self, path: &Path, text: &str) {
+        self.open_as(path, "plaintext", text);
+    }
+
+    pub fn open_as(&mut self, path: &Path, language_id: &str, text: &str) {
         self.notify("textDocument/didOpen", json!({ "textDocument": {
-            "uri": uri(path), "languageId": "plaintext", "version": 1, "text": text }}));
+            "uri": uri(path), "languageId": language_id, "version": 1, "text": text }}));
     }
 
     pub fn change(&mut self, path: &Path, version: i64, text: &str) {
@@ -189,7 +193,8 @@ impl Client {
     pub fn shutdown(mut self) {
         self.request("shutdown", Value::Null);
         self.notify("exit", Value::Null);
-        let _ = self.child.wait();
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "botblame lsp must exit 0 after shutdown + exit, got {status}");
     }
 }
 

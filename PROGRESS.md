@@ -90,6 +90,10 @@ Not started: the spec says to do it only if everything above is green, and the d
 - `git diff <commit>` rewrites `.git/index` even with `GIT_OPTIONAL_LOCKS=0` → run against a private copy of the index (found by the safety invariants).
 - Chain base vs. later commits → baseline commits and per-path blame revision (above).
 - A paused repo still allows Bash commands starting with `botblame ` so the agent can reply.
+- The plan's "retry `update-ref` once on a race" is not implemented: every ref update happens under the store lock with the old value checked, so a race can't occur between botblame processes.
+- Comment markers are language-aware (found in final review: a language-agnostic scanner would have cut `#define` lines and `r#"` raw strings on save). Rust raw strings are skipped by the scanner. The demo was rewritten to resume one session, deliver the comment mid-run (`via post-tool`), keep the pin, and revert a different hunk than the one with the answered thread.
+- **LSP shutdown bug found by a flaky test and fixed:** `lsp_server::Connection::handle_shutdown` returns an error if any message other than `exit` arrives after `shutdown` (for example the client's reply to our own `inlayHint/refresh` request). The server then exited non-zero before the shutdown response was flushed. Shutdown and exit are now handled directly, and every LSP test asserts the server exits 0. Stress-tested: 0 failures in 40 runs of the LSP suites and 10 runs of the full `cargo test`.
+- Known limit added to the README: linked worktrees share `refs/botblame/live` but not `.git/botblame/`.
 - Revert/accept granularity follows blame lines of one agent commit, as planned; a partial selection reverts the whole hunk and notifies the user.
 
 ### What was NOT verified or does NOT pass

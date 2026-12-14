@@ -173,3 +173,39 @@ fn hover_shows_the_thread() {
     assert!(md.contains("agent: Because the spec said so."), "{md}");
     c.shutdown();
 }
+
+#[test]
+fn code_is_never_captured_or_cut_in_any_language() {
+    let repo = repo();
+    let path = repo.root.join("src.rs");
+    let mut c = Client::start(&repo.root, json!({}));
+    // Lines whose comment-like characters belong to code in their language.
+    let cases = [
+        ("rust", "assert!(f(r#\"let s = \"// @agent nope\";\"#));\n"),
+        ("c", "#define MAX 10 // @agent why 10?\n#define OTHER 1\n"),
+        ("python", "x = a // b # @agent real\ny = a // b\n"),
+        ("javascript", "this.#client.send(); // plain\n"),
+        ("lua", "x = 1 // 2\n"),
+        ("rust", "# @agent not a rust comment\n; @agent neither\n"),
+    ];
+    for (lang, text) in cases {
+        c.open_as(&path, lang, text);
+        c.save(&path, text);
+        let edit = c.wait_for(Duration::from_millis(600), |m| m["method"] == "workspace/applyEdit");
+        match (lang, text.contains("# @agent real")) {
+            ("c", _) => {
+                // The `#define` line keeps its code: only the trailing comment goes.
+                let m = edit.expect("trailing // comment in C is a real comment");
+                let e = &m["params"]["edit"]["changes"][uri(&path)][0]["range"];
+                assert_eq!(e["start"], json!({ "line": 0, "character": 14 }), "{m}");
+            }
+            ("python", true) => {
+                let m = edit.expect("# comment in Python");
+                assert_eq!(m["params"]["edit"]["changes"][uri(&path)][0]["range"]["start"], json!({ "line": 0, "character": 10 }), "{m}");
+            }
+            _ => assert!(edit.is_none(), "{lang}: {text:?} must not be touched: {edit:?}"),
+        }
+        c.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri(&path) } }));
+    }
+    c.shutdown();
+}

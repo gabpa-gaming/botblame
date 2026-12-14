@@ -31,18 +31,44 @@ pub struct Marker {
     pub text: String,
 }
 
-const LINE_PREFIXES: [&str; 4] = ["//", "#", "--", ";"];
-/// Prefixes that may also follow code on the same line.
-const TRAILING_PREFIXES: [&str; 2] = ["//", "#"];
+/// Which comment syntaxes a language has. Using the wrong set is dangerous:
+/// capture deletes the comment from the buffer, so `#` in C (`#define`) or
+/// `//` in Python (floor division) must never be read as a comment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Style {
+    /// Prefixes recognised at the start of a line.
+    pub line: &'static [&'static str],
+    /// Prefixes recognised after code on the same line.
+    pub trailing: &'static [&'static str],
+    /// Single-line `/* … */`.
+    pub block: bool,
+}
+
+const HASH: Style = Style { line: &["#"], trailing: &["#"], block: false };
+const DASH: Style = Style { line: &["--"], trailing: &["--"], block: false };
+const SEMI: Style = Style { line: &[";"], trailing: &[], block: false };
+/// C-family, Rust, Go, JS/TS, and the default for unknown or plain-text files.
+const SLASH: Style = Style { line: &["//"], trailing: &["//"], block: true };
+
+pub fn style_for(language_id: &str) -> Style {
+    match language_id {
+        "python" | "shellscript" | "sh" | "bash" | "zsh" | "fish" | "ruby" | "perl" | "yaml" | "toml"
+        | "makefile" | "dockerfile" | "nix" | "r" | "powershell" | "elixir" | "coffeescript" | "conf"
+        | "properties" | "gitignore" | "just" => HASH,
+        "lua" | "sql" | "haskell" | "elm" | "ada" | "vhdl" => DASH,
+        "lisp" | "clojure" | "scheme" | "emacs-lisp" | "commonlisp" | "asm" | "nasm" | "ini" => SEMI,
+        _ => SLASH,
+    }
+}
 
 /// Find the start byte of a comment on `line`, if any: tracks `"` and `'`
 /// quotes (with backslash escapes) before the prefix. Limits: no multi-line
 /// strings or block comments; a lone `'` (a Rust lifetime, say) is treated as
 /// a quote only if it closes on the same line.
-fn comment_start(line: &str) -> Option<(usize, bool)> {
+fn comment_start(line: &str, st: Style) -> Option<(usize, bool)> {
     let trimmed = line.trim_start();
     let indent = line.len() - trimmed.len();
-    if LINE_PREFIXES.iter().any(|p| trimmed.starts_with(p)) || trimmed.starts_with("/*") {
+    if st.line.iter().any(|p| trimmed.starts_with(p)) || (st.block && trimmed.starts_with("/*")) {
         return Some((indent, true));
     }
     let b = line.as_bytes();
@@ -59,6 +85,10 @@ fn comment_start(line: &str) -> Option<(usize, bool)> {
                 }
             }
             None => {
+                if let Some(end) = raw_string_end(b, i) {
+                    i = end; // skip a Rust raw string `r#"…"#` entirely
+                    continue;
+                }
                 if c == b'"' {
                     quote = Some(c);
                 } else if c == b'\'' {
@@ -77,8 +107,8 @@ fn comment_start(line: &str) -> Option<(usize, bool)> {
                     if closes {
                         quote = Some(c);
                     }
-                } else if TRAILING_PREFIXES.iter().any(|p| line[i..].starts_with(p))
-                    || line[i..].starts_with("/*")
+                } else if st.trailing.iter().any(|p| line[i..].starts_with(p))
+                    || (st.block && line[i..].starts_with("/*"))
                 {
                     return Some((i, false));
                 }
@@ -89,14 +119,39 @@ fn comment_start(line: &str) -> Option<(usize, bool)> {
     None
 }
 
+/// If a Rust raw string (`r"…"`, `r#"…"#`, `br#"…"#`) starts at `i`, the index
+/// just past it (or the end of the line if it doesn't close there).
+fn raw_string_end(b: &[u8], i: usize) -> Option<usize> {
+    if b[i] != b'r' {
+        return None;
+    }
+    let prev_ident = |k: usize| k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_');
+    if prev_ident(i) && !(b[i - 1] == b'b' && !prev_ident(i - 1)) {
+        return None;
+    }
+    let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
+    if b.get(i + 1 + hashes) != Some(&b'"') {
+        return None;
+    }
+    let body = i + 2 + hashes;
+    let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
+    Some(
+        b[body..]
+            .windows(close.len())
+            .position(|w| w == close.as_slice())
+            .map_or(b.len(), |p| body + p + close.len()),
+    )
+}
+
 /// Text of the comment starting at `start`, with prefix and any `*/` removed.
-fn comment_body(line: &str, start: usize) -> &str {
+fn comment_body(line: &str, start: usize, st: Style) -> &str {
     let rest = &line[start..];
-    let rest = if let Some(r) = rest.strip_prefix("/*") {
+    let rest = if let Some(r) = rest.strip_prefix("/*").filter(|_| st.block) {
         r.split("*/").next().unwrap_or(r)
     } else {
-        LINE_PREFIXES
+        st.line
             .iter()
+            .chain(st.trailing)
             .find_map(|p| rest.strip_prefix(p))
             .unwrap_or(rest)
     };
@@ -104,16 +159,17 @@ fn comment_body(line: &str, start: usize) -> &str {
 }
 
 /// Is `line` a comment-only line (used to skip to the anchor line)?
-pub fn is_comment_line(line: &str) -> bool {
-    matches!(comment_start(line), Some((_, true)))
+pub fn is_comment_line(line: &str, language_id: &str) -> bool {
+    matches!(comment_start(line, style_for(language_id)), Some((_, true)))
 }
 
-pub fn find_markers(text: &str) -> Vec<Marker> {
+pub fn find_markers(text: &str, language_id: &str) -> Vec<Marker> {
+    let st = style_for(language_id);
     let mut out = Vec::new();
     for (idx, raw) in text.split('\n').enumerate() {
         let line = raw.trim_end_matches('\r');
-        let Some((start, whole)) = comment_start(line) else { continue };
-        let body = comment_body(line, start);
+        let Some((start, whole)) = comment_start(line, st) else { continue };
+        let body = comment_body(line, start, st);
         let Some(pos) = body.find("@agent") else { continue };
         let after = &body[pos + "@agent".len()..];
         if after.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
@@ -315,20 +371,60 @@ pub fn format_delivery(items: &[QueueItem]) -> String {
 mod tests {
     use super::*;
 
-    fn one(text: &str) -> Marker {
-        let m = find_markers(text);
-        assert_eq!(m.len(), 1, "{text:?} -> {m:?}");
+    fn one_in(lang: &str, text: &str) -> Marker {
+        let m = find_markers(text, lang);
+        assert_eq!(m.len(), 1, "{lang}: {text:?} -> {m:?}");
         m.into_iter().next().unwrap()
     }
 
+    fn one(text: &str) -> Marker {
+        one_in("rust", text)
+    }
+
+    fn none(lang: &str, text: &str) {
+        assert!(find_markers(text, lang).is_empty(), "{lang}: {text:?} must not be a marker");
+    }
+
     #[test]
-    fn comment_styles() {
+    fn comment_styles_per_language() {
         assert_eq!(one("    // @agent why unwrap?").text, "why unwrap?");
-        assert_eq!(one("# @agent use a dict").text, "use a dict");
-        assert_eq!(one("-- @agent index this").text, "index this");
-        assert_eq!(one("; @agent hmm").text, "hmm");
+        assert_eq!(one_in("python", "# @agent use a dict").text, "use a dict");
+        assert_eq!(one_in("lua", "-- @agent index this").text, "index this");
+        assert_eq!(one_in("lisp", "; @agent hmm").text, "hmm");
         assert_eq!(one("/* @agent single line */").text, "single line");
         assert_eq!(one("//@agent no space").text, "no space");
+        // Unknown and plain-text files use the C family syntax.
+        assert_eq!(one_in("plaintext", "// @agent note").text, "note");
+        assert_eq!(one_in("some-new-language", "// @agent note").text, "note");
+    }
+
+    #[test]
+    fn other_languages_prefixes_are_not_comments() {
+        none("rust", "# @agent no");
+        none("rust", "-- @agent no");
+        none("rust", "; @agent no");
+        none("python", "// @agent no");
+        none("python", "/* @agent no */");
+        none("lua", "// @agent no");
+        none("lua", "# @agent no");
+        none("plaintext", "# @agent no");
+    }
+
+    #[test]
+    fn code_that_looks_like_a_comment_is_never_a_marker() {
+        // The comment-prefix characters of another language must not cut code.
+        none("rust", r##"assert!(find_markers(r#"let s = "// @agent nope";"#).is_empty());"##);
+        none("rust", r##"let a = r"// @agent in a plain raw string";"##);
+        assert_eq!(one(r##"let a = r#"x"#; // @agent real after raw"##).text, "real after raw");
+        none("rust", r###"let b = br#"# @agent "# "#;"###.replace("# @agent", "// @agent").as_str());
+        assert_eq!(one_in("c", "#define MAX 10 // @agent why 10?").remove_from, "#define MAX 10".len());
+        // Python floor division is not a comment; the real `#` comment is.
+        let m = one_in("python", "x = a // b  # @agent why");
+        assert_eq!(m.remove_from, "x = a // b".len());
+        // JS private fields use `#`.
+        let m = one_in("javascript", "this.#client.send(); // @agent why?");
+        assert_eq!(m.remove_from, "this.#client.send();".len());
+        none("javascript", "this.#client.send(); // plain comment");
     }
 
     #[test]
@@ -337,16 +433,17 @@ mod tests {
         assert!(!m.whole_line);
         assert_eq!(m.remove_from, "let x = 1;".len());
         assert_eq!(m.text, "why 1?");
-        let m = one("x = 2  # @agent q");
-        assert_eq!(m.remove_from, "x = 2".len());
+        assert_eq!(one_in("python", "x = 2  # @agent q").remove_from, "x = 2".len());
         assert_eq!(one("call(); /* @agent q */").remove_from, "call();".len());
+        // `;` is only a comment at the start of a line: it terminates statements elsewhere.
+        none("lisp", "(f x) ; @agent trailing semicolons are not captured");
     }
 
     #[test]
     fn not_inside_strings() {
-        assert!(find_markers(r#"let s = "// @agent nope";"#).is_empty());
-        assert!(find_markers(r#"let s = '# @agent nope';"#).is_empty());
-        assert!(find_markers(r#"let s = "a \" // @agent nope";"#).is_empty());
+        none("rust", r#"let s = "// @agent nope";"#);
+        none("python", r#"s = '# @agent nope'"#);
+        none("rust", r#"let s = "a \" // @agent nope";"#);
         // a string followed by a real comment
         assert_eq!(one(r#"let s = "x"; // @agent real"#).text, "real");
         // lifetime apostrophe does not swallow the comment
@@ -355,9 +452,9 @@ mod tests {
 
     #[test]
     fn requires_comment_and_word_boundary() {
-        assert!(find_markers("let agent = 1; @agent").is_empty());
-        assert!(find_markers("// @agents are great").is_empty());
-        assert!(find_markers("// mention of agent").is_empty());
+        none("rust", "let agent = 1; @agent");
+        none("rust", "// @agents are great");
+        none("rust", "// mention of agent");
         assert_eq!(one("// please @agent check this").text, "check this");
     }
 
@@ -372,7 +469,7 @@ mod tests {
 
     #[test]
     fn crlf_and_line_numbers() {
-        let ms = find_markers("a\r\n// @agent one\r\nb\n# @agent two");
+        let ms = find_markers("a\r\n// @agent one\r\nb\n// @agent two", "rust");
         assert_eq!(ms.iter().map(|m| (m.line, m.text.as_str())).collect::<Vec<_>>(), [(1, "one"), (3, "two")]);
     }
 
