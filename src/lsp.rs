@@ -5,6 +5,7 @@
 
 use crate::blame::{self, AgentHunk, BlameLine, Owner, hunks};
 use crate::session;
+use crate::transcript;
 use crate::store::Store;
 use anyhow::Result;
 use crossbeam_channel::select;
@@ -279,15 +280,20 @@ fn line_range(text: &str, a: u32, b: u32) -> Value {
 fn hover_markdown(store: &Store, session_id: &str, turn: u32) -> String {
     let short: String = session_id.chars().take(6).collect();
     let mut md = format!("**◆ agent · turn {turn}** · session {short}");
-    let prompt = session::load(store, session_id)
-        .ok()
-        .flatten()
-        .and_then(|s| s.turns.into_iter().find(|t| t.turn == turn))
-        .map(|t| t.prompt);
-    if let Some(p) = prompt {
+    let sess = session::load(store, session_id).ok().flatten();
+    let found = sess.as_ref().and_then(|s| {
+        s.turns.iter().find(|t| t.turn == turn).map(|t| (s, t))
+    });
+    if let Some((s, t)) = found {
         md.push('\n');
-        for l in p.lines() {
+        for l in t.prompt.lines() {
             md.push_str(&format!("\n> {l}"));
+        }
+        let reply = s.transcript_path.as_deref().and_then(|p| {
+            transcript::reply_from_file(p, &t.prompt, t.prompt_id.as_deref())
+        });
+        if let Some(r) = reply {
+            md.push_str(&format!("\n\n{r}"));
         }
     }
     md

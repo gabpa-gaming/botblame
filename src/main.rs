@@ -5,6 +5,7 @@ mod hook;
 mod lsp;
 mod session;
 mod store;
+mod transcript;
 mod util;
 
 use clap::{Parser, Subcommand};

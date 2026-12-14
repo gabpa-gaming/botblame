@@ -23,3 +23,14 @@
 - Deviation: LSP messages are handled as plain `serde_json::Value`, and `lsp-types` is not used. `lsp-types` 0.97 uses `fluent-uri` for `Uri`, which has no file-path helpers, and the protocol surface needed is small. URI ↔ path conversion is in `lsp.rs`.
 - Tests: 8 LSP protocol tests (`tests/lsp.rs`, real binary over stdio): hover on agent/human/old lines, diagnostics, line drift without saving, republish after tip change, files outside a repo, unknown request. Neovim 0.12.7 headless e2e (`scripts/e2e.sh`): diagnostics, hover, drift — all pass.
 - Gotcha found: `nvim -c luafile` runs with cwd = the repo, so test modules are located through `BB_TESTS`, not `getcwd()`.
+
+## Milestone 3: real Claude Code — DONE
+Verified against Claude Code 2.1.335 with a capture hook before writing handlers:
+- Hook stdin fields match the plan: `session_id`, `transcript_path`, `cwd`, `hook_event_name`, `prompt`, `tool_name`, `tool_input`, `tool_response` (PostToolUse), `stop_hook_active` (Stop).
+- Extra fields seen: `prompt_id` (same value as `promptId` on the user entry in the transcript, so turns match exactly), `tool_use_id` on Pre/PostToolUse, `permission_mode`, `effort`, and `last_assistant_message` on Stop.
+- `Edit`'s `tool_input` has `file_path`, `old_string`, `new_string`, `replace_all`. PostToolUse's `tool_response` includes `originalFile` and `structuredPatch`.
+- Headless `claude -p` runs fine nested inside another Claude Code session. `--model haiku` resolves to `claude-haiku-5-5`. `--output-format json` returns `session_id` and `result`.
+- In `-p` mode with `acceptEdits`, Bash is denied unless allowed with `--allowedTools`.
+- Transcript format: entries typed `user`/`assistant` with `message.content` (string or blocks) and `promptId`. The file also holds many other entry types, including request blobs that contain personal data, so the fixture `tests/fixtures/transcript_real.jsonl` keeps only user/assistant text and replaces tool payloads and paths.
+- `transcript.rs`: matches the turn by `prompt_id`, then exact, trimmed and prefix text; takes the last assistant text before the next real prompt; truncates at about 1500 chars at a word boundary. Hover shows prompt + reply.
+- Tests: transcript unit tests (real, broken and truncated fixtures); `tests/e2e/claude/main.rs` tests 1 (attribution + hover shows prompt and reply) and 2 (second turn after a human edit; resumed session keeps the human line as `human` and new lines are `agent t2`). Both pass with real Claude Code (`BOTBLAME_E2E_CLAUDE=1 cargo test --release --test claude_e2e -- --test-threads=1`). `scripts/demo.sh` runs end to end (attribution part).

@@ -15,6 +15,9 @@ pub struct Turn {
     /// Chain tip when the turn started (used by `since-last-turn`).
     #[serde(default)]
     pub tip: Option<String>,
+    /// Claude Code's `prompt_id`, matches `promptId` in the transcript.
+    #[serde(default)]
+    pub prompt_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -69,6 +72,7 @@ pub fn begin_turn_locked(
     id: &str,
     transcript: Option<&str>,
     prompt: &str,
+    prompt_id: Option<&str>,
 ) -> Result<u32> {
     let mut s = load(store, id)?.unwrap_or(Session {
         session_id: id.to_string(),
@@ -79,7 +83,9 @@ pub fn begin_turn_locked(
         s.transcript_path = Some(t.to_string());
     }
     let n = s.turns.last().map(|t| t.turn).unwrap_or(0) + 1;
-    s.turns.push(Turn { turn: n, prompt: prompt.to_string(), ts: util::now_iso(), tip: store.tip() });
+    s.turns.push(Turn { turn: n, prompt: prompt.to_string(), ts: util::now_iso(), tip: store.tip(),
+        prompt_id: prompt_id.map(str::to_string),
+    });
     util::write_json_atomic(&path(store, id), &s)?;
     Ok(n)
 }

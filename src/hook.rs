@@ -15,6 +15,8 @@ pub struct HookInput {
     pub cwd: Option<String>,
     pub hook_event_name: Option<String>,
     pub prompt: Option<String>,
+    pub prompt_id: Option<String>,
+    pub last_assistant_message: Option<String>,
     pub tool_name: Option<String>,
     pub tool_input: Option<Value>,
     pub tool_response: Option<Value>,
@@ -75,6 +77,7 @@ fn user_prompt(store: &Store, input: &HookInput) -> Result<Option<String>> {
             id,
             input.transcript_path.as_deref(),
             input.prompt.as_deref().unwrap_or(""),
+            input.prompt_id.as_deref(),
         )
     })?;
     Ok(None)
