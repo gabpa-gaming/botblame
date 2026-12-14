@@ -154,8 +154,13 @@ pub fn blame_buffer(
 
 /// Group contiguous lines of the same agent commit.
 pub fn hunks(lines: &[BlameLine]) -> Vec<AgentHunk> {
+    hunks_where(lines, |_| true)
+}
+
+/// Like `hunks`, but only over the agent lines for which `keep` is true.
+pub fn hunks_where(lines: &[BlameLine], keep: impl Fn(&BlameLine) -> bool) -> Vec<AgentHunk> {
     let mut out: Vec<AgentHunk> = Vec::new();
-    for l in lines {
+    for l in lines.iter().filter(|l| keep(l)) {
         let Owner::Agent { session, turn, commit, .. } = &l.owner else { continue };
         match out.last_mut() {
             Some(h) if h.commit == *commit && h.end + 1 == l.line => h.end = l.line,

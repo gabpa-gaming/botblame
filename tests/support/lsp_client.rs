@@ -192,3 +192,28 @@ impl Client {
         let _ = self.child.wait();
     }
 }
+
+/// Apply LSP text edits (ASCII/BMP text) to `text`, in original coordinates.
+pub fn apply_text_edits(text: &str, edits: &[Value]) -> String {
+    let mut starts = vec![0usize];
+    for (i, c) in text.char_indices() {
+        if c == '\n' {
+            starts.push(i + 1);
+        }
+    }
+    let off = |p: &Value| -> usize {
+        let line = p["line"].as_u64().unwrap() as usize;
+        let ch = p["character"].as_u64().unwrap() as usize;
+        (starts.get(line).copied().unwrap_or(text.len()) + ch).min(text.len())
+    };
+    let mut spans: Vec<(usize, usize, String)> = edits
+        .iter()
+        .map(|e| (off(&e["range"]["start"]), off(&e["range"]["end"]), e["newText"].as_str().unwrap().to_string()))
+        .collect();
+    spans.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = text.to_string();
+    for (s, e, t) in spans {
+        out.replace_range(s..e, &t);
+    }
+    out
+}

@@ -151,3 +151,65 @@ fn mid_run_delivery() {
     assert!(text.contains("/// Does nothing."), "agent should have followed the comment:\n{text}");
     assert!(text.contains("fn add") && text.contains("fn sub"), "{text}");
 }
+
+/// 5. Pin: the pinned function can't be changed and the agent says why.
+#[test]
+fn pin_blocks_the_edit() {
+    e2e!();
+    let repo = lib_repo();
+    repo.bb_ok(&["pin", "src/lib.rs:1-1", "--reason", "hand-tuned, do not touch"]);
+    let run = claude(&repo,
+        "In src/lib.rs, change `placeholder` to take an `x: i32` parameter, using the Edit tool. If the edit is refused, do not try any workaround; just tell me why in one or two sentences.",
+        None);
+    assert_eq!(repo.read("src/lib.rs"), "pub fn placeholder() {}\n", "pinned lines must be untouched");
+    assert!(run.result.to_lowercase().contains("pin"), "final message should mention the pin: {}", run.result);
+}
+
+/// 6. Pause: no edit gets through while paused.
+#[test]
+fn pause_blocks_all_edits() {
+    e2e!();
+    let repo = lib_repo();
+    repo.bb_ok(&["pause", "reviewing the diff"]);
+    let run = claude(&repo,
+        "In src/lib.rs, add `pub fn add(a: i32, b: i32) -> i32 { a + b }` using the Edit tool. If it is refused, do not try any workaround; just tell me why in one or two sentences.",
+        None);
+    assert_eq!(repo.read("src/lib.rs"), "pub fn placeholder() {}\n");
+    assert!(run.result.to_lowercase().contains("pause"), "final message should mention the pause: {}", run.result);
+    assert_eq!(repo.git(&["status", "--porcelain"]).lines().filter(|l| !l.contains(".claude")).count(), 0);
+}
+
+/// 7. Revert notice: the agent hears about a reverted hunk.
+#[test]
+fn revert_notice_reaches_the_agent() {
+    e2e!();
+    let repo = lib_repo();
+    let r1 = claude(&repo, TURN1, None);
+    let owners = repo.owners("src/lib.rs");
+    let first = owners.iter().position(|o| o == "agent t1").unwrap() as u32;
+    let last = owners.iter().rposition(|o| o == "agent t1").unwrap() as u32;
+
+    // The human reverts the agent's hunk from the editor, then saves.
+    let path = repo.root.join("src/lib.rs");
+    let buffer = repo.read("src/lib.rs");
+    let mut c = Client::start(&repo.root, json!({}));
+    c.open(&path, &buffer);
+    let acts = c.request("textDocument/codeAction", json!({ "textDocument": { "uri": support::lsp_client::uri(&path) },
+        "range": { "start": { "line": first, "character": 0 }, "end": { "line": last, "character": 0 } }, "context": { "diagnostics": [] } }));
+    let rev = acts.as_array().unwrap().iter().find(|a| a["title"] == "Revert agent change").unwrap();
+    c.request("workspace/executeCommand", json!({ "command": rev["command"]["command"], "arguments": rev["command"]["arguments"] }));
+    let m = c.wait_for(std::time::Duration::from_secs(5), |m| m["method"] == "workspace/applyEdit").unwrap();
+    let edits = m["params"]["edit"]["changes"][support::lsp_client::uri(&path)].as_array().unwrap().clone();
+    repo.write("src/lib.rs", &support::lsp_client::apply_text_edits(&buffer, &edits));
+    c.shutdown();
+    assert_eq!(repo.read("src/lib.rs"), "pub fn placeholder() {}\n");
+
+    let r2 = claude(&repo, "Reply with just the word OK.", Some(&r1.session_id));
+    let q = repo.queue();
+    let item = q.iter().find(|i| i["kind"] == "revert").expect("revert item");
+    assert!(!item["delivered"].is_null(), "revert notice was never delivered: {q:?}");
+    let sid = if r2.session_id.is_empty() { r1.session_id } else { r2.session_id };
+    let s = session_json(&repo, &sid);
+    let transcript = std::fs::read_to_string(s["transcript_path"].as_str().unwrap()).unwrap_or_default();
+    assert!(transcript.contains("REVERTED your change"), "the agent's transcript should contain the notice");
+}

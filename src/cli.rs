@@ -95,6 +95,77 @@ pub fn reply(store: &Store, id: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Split `path[:a-b]` / `path[:a]` into the path and an optional line range.
+pub fn split_range(arg: &str) -> (String, Option<(u32, u32)>) {
+    if let Some((p, r)) = arg.rsplit_once(':') {
+        let parse = |s: &str| s.parse::<u32>().ok();
+        let range = match r.split_once('-') {
+            Some((a, b)) => parse(a).zip(parse(b)),
+            None => parse(r).map(|a| (a, a)),
+        };
+        if let Some((a, b)) = range {
+            return (p.to_string(), Some((a.min(b), a.max(b))));
+        }
+    }
+    (arg.to_string(), None)
+}
+
+pub fn pin(store: &Store, arg: &str, reason: Option<&str>) -> Result<()> {
+    let (path, range) = split_range(arg);
+    let rel = rel_arg(store, &path)?;
+    let text = std::fs::read_to_string(store.root.join(&rel)).unwrap_or_default();
+    if let Some((a, _)) = range {
+        if a as usize > text.split('\n').count() {
+            bail!("{rel} has no line {a}");
+        }
+    }
+    let p = crate::pins::add(store, &rel, range, &text, reason.unwrap_or("pinned from the CLI"))?;
+    match range {
+        Some((a, b)) => println!("pinned {rel}:{a}-{b} as {}", p.id),
+        None => println!("pinned {rel} (whole file) as {}", p.id),
+    }
+    Ok(())
+}
+
+pub fn unpin(store: &Store, arg: &str) -> Result<()> {
+    let (path, range) = split_range(arg);
+    let n = if crate::pins::load(store).iter().any(|p| p.id == arg) {
+        crate::pins::remove(store, arg, None, None)?
+    } else {
+        let rel = rel_arg(store, &path)?;
+        let text = std::fs::read_to_string(store.root.join(&rel)).ok();
+        crate::pins::remove(store, &rel, range, text.as_deref())?
+    };
+    if n == 0 {
+        bail!("no matching pin");
+    }
+    println!("removed {n} pin(s)");
+    Ok(())
+}
+
+pub fn pause(store: &Store, reason: Option<&str>) -> Result<()> {
+    store.with_lock(|| {
+        let mut st = store.ensure_state_locked()?;
+        st.paused = Some(crate::store::Paused {
+            reason: reason.unwrap_or("paused by the user").to_string(),
+            since: crate::util::now_iso(),
+        });
+        store.save_state(&st)
+    })?;
+    println!("agent edits are paused");
+    Ok(())
+}
+
+pub fn resume(store: &Store) -> Result<()> {
+    store.with_lock(|| {
+        let mut st = store.ensure_state_locked()?;
+        st.paused = None;
+        store.save_state(&st)
+    })?;
+    println!("agent edits resumed");
+    Ok(())
+}
+
 pub fn clean(store: &Store, yes: bool) -> Result<()> {
     if !yes && !confirm("Delete refs/botblame/* and .git/botblame/?") {
         bail!("aborted");
@@ -145,8 +216,22 @@ pub fn status(store: &Store, json_out: bool) -> Result<()> {
         }
     }
 
+    let queue = crate::comments::read_queue(store);
+    let count = |st: &str| queue.iter().filter(|q| q.status == st).count();
+    let pin_info: Vec<Value> = crate::pins::load(store)
+        .iter()
+        .map(|p| {
+            let text = std::fs::read_to_string(store.root.join(&p.path)).ok();
+            let r = crate::pins::resolve(p, text.as_deref());
+            json!({ "id": p.id, "path": p.path, "whole_file": p.whole_file, "reason": p.reason,
+                    "range": r.range, "stale": r.range.is_none() })
+        })
+        .collect();
+
     if json_out {
         let v = json!({
+            "queue": { "pending": count("pending"), "delivered": count("delivered"), "answered": count("answered") },
+            "pins": pin_info,
             "initialised": st.is_some(),
             "base": st.as_ref().and_then(|s| s.base.clone()),
             "tip": tip,
@@ -171,6 +256,12 @@ pub fn status(store: &Store, json_out: bool) -> Result<()> {
     println!("sessions: {}", sessions.len());
     for s in &sessions {
         println!("  {}  {} turn(s)", s.session_id, s.turns.len());
+    }
+    println!("queue: {} pending, {} delivered, {} answered", count("pending"), count("delivered"), count("answered"));
+    println!("pins: {}", pin_info.len());
+    for p in &pin_info {
+        let where_ = if p["whole_file"] == true { "whole file".to_string() } else if p["stale"] == true { "STALE".to_string() } else { format!("lines {}-{}", p["range"][0], p["range"][1]) };
+        println!("  {} {} ({where_}) {}", p["id"].as_str().unwrap_or(""), p["path"].as_str().unwrap_or(""), p["reason"].as_str().unwrap_or(""));
     }
     println!("agent lines per file:");
     if per_file.is_empty() {

@@ -3,9 +3,10 @@
 //! Messages are handled as plain JSON values; the protocol surface used here
 //! is small and this avoids coupling to a particular `lsp-types` release.
 
-use crate::blame::{self, AgentHunk, BlameLine, Owner, hunks};
+use crate::blame::{self, AgentHunk, BlameLine, Owner, hunks_where};
 use crate::comments::{self, MarkerKind, QueueItem};
-use crate::pins::resolve_anchor;
+use crate::pins::{self, Pin, resolve_anchor};
+use crate::review;
 use crate::session;
 use crate::transcript;
 use crate::store::Store;
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
 const WATCH_EVERY: Duration = Duration::from_secs(1);
-const COMMANDS: [&str; 1] = ["botblame.ask"];
+const COMMANDS: [&str; 5] = ["botblame.ask", "botblame.accept", "botblame.revert", "botblame.pin", "botblame.unpin"];
 const WATCHED_FILES: [&str; 4] = ["queue.jsonl", "threads.jsonl", "pins.json", "review.json"];
 
 struct Doc {
@@ -45,12 +46,14 @@ struct Server {
     last_watch: Instant,
     next_id: i32,
     inlay_refresh: bool,
+    show_accepted: bool,
     pending_edits: HashMap<RequestId, Rc<Store>>,
 }
 
 pub fn run() -> Result<()> {
     let (conn, io) = Connection::stdio();
     let (id, params) = conn.initialize_start()?;
+    let show_accepted = params["initializationOptions"]["showAccepted"] == true;
     let inlay_refresh = params["capabilities"]["workspace"]["inlayHint"]["refreshSupport"] == true;
     let caps = json!({
         "capabilities": {
@@ -72,6 +75,7 @@ pub fn run() -> Result<()> {
         last_watch: Instant::now(),
         next_id: 0,
         inlay_refresh,
+        show_accepted,
         pending_edits: HashMap::new(),
     };
     s.main_loop()?;
@@ -131,18 +135,29 @@ impl Server {
         let line = params["position"]["line"].as_u64().unwrap_or(0) as u32 + 1;
         let Some((store, rel, lines)) = self.blame_doc(uri) else { return Value::Null };
         let text = self.docs[uri].text.clone();
-        let thread = thread_markdown(&store, &rel, &text, line);
+        let accepted = review::load(&store);
         let agent = lines.iter().find(|l| l.line == line).and_then(|bl| match &bl.owner {
-            Owner::Agent { session, turn, .. } => Some(hover_markdown(&store, session, *turn)),
+            Owner::Agent { session, turn, .. } => {
+                Some(hover_markdown(&store, session, *turn, review::is_accepted(&accepted, &rel, &bl.owner)))
+            }
             _ => None,
         });
-        let md = match (agent, thread) {
-            (None, None) => return Value::Null,
-            (Some(a), None) => a,
-            (None, Some(t)) => t,
-            (Some(a), Some(t)) => format!("{a}\n\n---\n{t}"),
-        };
-        json!({ "contents": { "kind": "markdown", "value": md }, "range": line_range(&text, line, line) })
+        let pinned = doc_pins(&store, &rel, &text)
+            .into_iter()
+            .find(|(_, (a, b))| (*a..=*b).contains(&line))
+            .map(|(p, _)| format!("📌 pinned: {}", p.reason));
+        let thread = thread_markdown(&store, &rel, &text, line);
+        let parts: Vec<String> = [agent, pinned, thread].into_iter().flatten().collect();
+        if parts.is_empty() {
+            return Value::Null;
+        }
+        json!({ "contents": { "kind": "markdown", "value": parts.join("\n\n---\n") }, "range": line_range(&text, line, line) })
+    }
+
+    /// Hunks of unaccepted agent lines (all agent lines with `showAccepted`).
+    fn visible_hunks(&self, store: &Store, rel: &str, lines: &[BlameLine]) -> Vec<AgentHunk> {
+        let accepted = review::load(store);
+        hunks_where(lines, |l| self.show_accepted || !review::is_accepted(&accepted, rel, &l.owner))
     }
 
     fn inlay_hints(&mut self, params: &Value) -> Value {
@@ -150,7 +165,7 @@ impl Server {
         let Some((store, rel, lines)) = self.blame_doc(uri) else { return json!([]) };
         let text = self.docs[uri].text.clone();
         let mut out = Vec::new();
-        for h in hunks(&lines) {
+        for h in self.visible_hunks(&store, &rel, &lines) {
             out.push(hint(&text, h.start, &format!("◆ turn {}", h.turn)));
         }
         let src: Vec<&str> = text.split('\n').collect();
@@ -164,6 +179,9 @@ impl Server {
                 out.push(hint(&text, l, label));
             }
         }
+        for (_, (a, _)) in doc_pins(&store, &rel, &text) {
+            out.push(hint(&text, a, "📌 pinned"));
+        }
         json!(out)
     }
 
@@ -175,11 +193,23 @@ impl Server {
         if b > a && r["end"]["character"].as_u64() == Some(0) {
             b -= 1; // selection ends at the start of the next line
         }
-        let Some((_, _, lines)) = self.blame_doc(&uri) else { return json!([]) };
-        let agent: Vec<u32> = lines.iter().filter(|l| (a..=b).contains(&l.line) && l.owner.is_agent()).map(|l| l.line).collect();
+        let Some((store, rel, lines)) = self.blame_doc(&uri) else { return json!([]) };
+        let text = self.docs[&uri].text.clone();
+        let accepted = review::load(&store);
+        let agent: Vec<&BlameLine> = lines.iter().filter(|l| (a..=b).contains(&l.line) && l.owner.is_agent()).collect();
+        let arg = |s: u32, e: u32| json!({ "uri": uri, "start": s, "end": e });
         let mut out = Vec::new();
-        if let (Some(&first), Some(&last)) = (agent.first(), agent.last()) {
-            out.push(action("Ask agent why", "botblame.ask", json!({ "uri": uri, "start": first, "end": last })));
+        if let (Some(first), Some(last)) = (agent.first(), agent.last()) {
+            let (f, l) = (first.line, last.line);
+            if agent.iter().any(|x| !review::is_accepted(&accepted, &rel, &x.owner)) {
+                out.push(action("Accept agent change", "botblame.accept", arg(f, l)));
+            }
+            out.push(action("Revert agent change", "botblame.revert", arg(f, l)));
+            out.push(action("Ask agent why", "botblame.ask", arg(f, l)));
+        }
+        out.push(action("Pin lines (agent can't edit)", "botblame.pin", arg(a, b)));
+        if doc_pins(&store, &rel, &text).iter().any(|(_, (s, e))| *s <= b && a <= *e) {
+            out.push(action("Unpin", "botblame.unpin", arg(a, b)));
         }
         json!(out)
     }
@@ -188,27 +218,72 @@ impl Server {
         let arg = &params["arguments"][0];
         let uri = arg["uri"].as_str().unwrap_or("").to_string();
         let (start, end) = (arg["start"].as_u64().unwrap_or(1) as u32, arg["end"].as_u64().unwrap_or(1) as u32);
-        let Some((store, rel, _)) = self.blame_doc(&uri) else { return Value::Null };
+        let Some((store, rel, lines)) = self.blame_doc(&uri) else { return Value::Null };
         let text = self.docs[&uri].text.clone();
-        match params["command"].as_str() {
+        let src: Vec<&str> = text.split('\n').collect();
+        let result: Result<()> = match params["command"].as_str() {
             Some("botblame.ask") => {
-                let lines: Vec<&str> = text.split('\n').collect();
-                let anchor = lines.get(start as usize - 1).copied().unwrap_or("").trim_end_matches('\r');
+                let anchor = src.get(start as usize - 1).copied().unwrap_or("").trim_end_matches('\r');
                 let item = QueueItem::new(
                     "ask", &rel, start, anchor,
                     &format!("Why did you write {rel}:{start}-{end}?"),
-                    context_lines(&lines, start as usize - 1, &[]),
+                    context_lines(&src, start as usize - 1, &[]),
                 );
-                if let Err(e) = comments::enqueue(&store, item) {
-                    store.log(&format!("ask: {e:#}"));
-                }
-                self.refresh_hints();
+                comments::enqueue(&store, item).map(|_| ())
             }
+            Some("botblame.accept") => {
+                let sel: Vec<BlameLine> = lines.iter().filter(|l| (start..=end).contains(&l.line)).cloned().collect();
+                review::accept(&store, &rel, &sel).map(|_| ())
+            }
+            Some("botblame.revert") => self.revert(&store, &rel, &uri, &text, &lines, start, end),
+            Some("botblame.pin") => {
+                pins::add(&store, &rel, Some((start, end)), &text, "pinned from editor").map(|_| ())
+            }
+            Some("botblame.unpin") => pins::remove(&store, &rel, Some((start, end)), Some(&text)).map(|_| ()),
             other => {
                 store.log(&format!("unknown command {other:?}"));
+                Ok(())
             }
+        };
+        if let Err(e) = result {
+            store.log(&format!("{:?}: {e:#}", params["command"]));
+            self.notify("window/showMessage", json!({ "type": 1, "message": format!("botblame: {e:#}") }));
         }
+        self.refresh_hints();
+        // Re-publish right away instead of waiting for the next poll.
+        self.publish(&uri);
         Value::Null
+    }
+
+    fn revert(&mut self, store: &Rc<Store>, rel: &str, uri: &str, text: &str, lines: &[BlameLine], a: u32, b: u32) -> Result<()> {
+        let plan = review::plan_revert(store, rel, text, lines, a, b)?;
+        if plan.edits.is_empty() {
+            self.notify("window/showMessage", json!({ "type": 2, "message": "botblame: nothing to revert in the selection" }));
+            return Ok(());
+        }
+        for n in &plan.notes {
+            store.log(n);
+            self.notify("window/showMessage", json!({ "type": 3, "message": format!("botblame: {n}") }));
+        }
+        let edits: Vec<Value> = plan.edits.iter().map(|e| json!({
+            "range": { "start": { "line": e.start.0, "character": e.start.1 }, "end": { "line": e.end.0, "character": e.end.1 } },
+            "newText": e.new_text })).collect();
+        self.next_id += 1;
+        let id: RequestId = self.next_id.into();
+        self.pending_edits.insert(id.clone(), store.clone());
+        self.send(Request {
+            id,
+            method: "workspace/applyEdit".into(),
+            params: json!({ "label": "botblame: revert agent change", "edit": { "changes": { uri: edits } } }),
+        });
+        // Tell the agent at its next tool call or stop.
+        let src: Vec<&str> = text.split('\n').collect();
+        for (turn, first, last) in plan.reverted {
+            let anchor = src.get(first as usize - 1).copied().unwrap_or("");
+            let item = QueueItem::new("revert", rel, first, anchor, &review::revert_notice(rel, turn, first, last), vec![]);
+            comments::enqueue(store, item)?;
+        }
+        Ok(())
     }
 
     fn on_response(&mut self, r: Response) {
@@ -232,7 +307,6 @@ impl Server {
         let Some((store, rel, _)) = self.blame_doc(uri) else { return };
         let text = self.docs[uri].text.clone();
         let markers = comments::find_markers(&text);
-        let markers: Vec<_> = markers.into_iter().filter(|m| m.kind == MarkerKind::Comment).collect();
         if markers.is_empty() {
             return;
         }
@@ -242,6 +316,23 @@ impl Server {
         let removed_whole: Vec<usize> = markers.iter().filter(|m| m.whole_line).map(|m| m.line).collect();
         let mut edits = Vec::new();
         for m in &markers {
+            if m.kind == MarkerKind::Pin {
+                // Pin the block below the marker, up to the next blank line.
+                let first = m.line + 1;
+                let last = (first..n_real).take_while(|&i| !lines[i].trim().is_empty()).last();
+                let Some(last) = last.filter(|_| m.whole_line && first < n_real && !lines[first].trim().is_empty()) else { continue };
+                let shift = removed_whole.iter().filter(|&&r| r < first).count();
+                let reason = if m.text.is_empty() { "pinned with @agent pin" } else { m.text.as_str() };
+                let block: Vec<String> = lines[first..=last].iter().map(|l| l.to_string()).collect();
+                let r = pins::add_block(&store, &rel, block, (first + 1 - shift) as u32, reason);
+                if let Err(e) = r {
+                    store.log(&format!("capture pin: {e:#}"));
+                    continue;
+                }
+                edits.push(json!({ "range": { "start": { "line": m.line, "character": 0 },
+                    "end": { "line": m.line + 1, "character": 0 } }, "newText": "" }));
+                continue;
+            }
             // Anchor: the next non-comment, non-blank line (else the previous code line).
             let anchor_idx = if m.whole_line {
                 (m.line + 1..lines.len())
@@ -410,9 +501,14 @@ impl Server {
     fn publish(&mut self, uri: &str) {
         let Some(version) = self.docs.get(uri).map(|d| d.version) else { return };
         let diags = match self.blame_doc(uri) {
-            Some((_, _, lines)) => {
+            Some((store, rel, lines)) => {
                 let text = &self.docs[uri].text;
-                hunks(&lines).iter().map(|h| diagnostic(text, h)).collect()
+                let mut d: Vec<Value> = self.visible_hunks(&store, &rel, &lines).iter().map(|h| diagnostic(text, h)).collect();
+                for (p, (a, b)) in doc_pins(&store, &rel, text) {
+                    d.push(json!({ "range": line_range(text, a, b), "severity": 4, "source": "botblame",
+                                   "message": format!("pinned: {}", p.reason) }));
+                }
+                d
             }
             None => vec![],
         };
@@ -421,6 +517,15 @@ impl Server {
             json!({ "uri": uri, "version": version, "diagnostics": diags }),
         );
     }
+}
+
+/// Pins of `rel` resolved in the buffer text (stale ones are left out).
+fn doc_pins(store: &Store, rel: &str, text: &str) -> Vec<(Pin, (u32, u32))> {
+    pins::load(store)
+        .iter()
+        .filter(|p| p.path == rel)
+        .filter_map(|p| pins::resolve(p, Some(text)).range.map(|r| (p.clone(), r)))
+        .collect()
 }
 
 fn marks_of(st: &Store) -> Marks {
@@ -500,9 +605,12 @@ fn line_range(text: &str, a: u32, b: u32) -> Value {
     })
 }
 
-fn hover_markdown(store: &Store, session_id: &str, turn: u32) -> String {
+fn hover_markdown(store: &Store, session_id: &str, turn: u32, accepted: bool) -> String {
     let short: String = session_id.chars().take(6).collect();
     let mut md = format!("**◆ agent · turn {turn}** · session {short}");
+    if accepted {
+        md.push_str(" · accepted");
+    }
     let sess = session::load(store, session_id).ok().flatten();
     let found = sess.as_ref().and_then(|s| {
         s.turns.iter().find(|t| t.turn == turn).map(|t| (s, t))

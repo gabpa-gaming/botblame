@@ -1,10 +1,12 @@
 mod blame;
 mod cli;
 mod comments;
+mod editrange;
 mod git;
 mod hook;
 mod lsp;
 mod pins;
+mod review;
 mod session;
 mod store;
 mod transcript;
@@ -36,6 +38,19 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Pin lines or a file so the agent can't edit them
+    Pin {
+        /// path, path:line or path:start-end
+        target: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Remove a pin by id, or by path[:range]
+    Unpin { target: String },
+    /// Deny all agent edits until `resume`
+    Pause { reason: Option<String> },
+    /// Allow agent edits again
+    Resume,
     /// Answer a feedback item (used by the agent)
     Reply { id: String, text: String },
     /// Run the language server on stdio
@@ -74,6 +89,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Hook { .. } => unreachable!(),
         Cmd::Blame { path } => cli::blame_cmd(&cli::open_store()?, &path),
         Cmd::Status { json } => cli::status(&cli::open_store()?, json),
+        Cmd::Pin { target, reason } => cli::pin(&cli::open_store()?, &target, reason.as_deref()),
+        Cmd::Unpin { target } => cli::unpin(&cli::open_store()?, &target),
+        Cmd::Pause { reason } => cli::pause(&cli::open_store()?, reason.as_deref()),
+        Cmd::Resume => cli::resume(&cli::open_store()?),
         Cmd::Reply { id, text } => cli::reply(&cli::open_store()?, &id, &text),
         Cmd::Lsp => lsp::run(),
         Cmd::Clean { yes } => cli::clean(&cli::open_store()?, yes),

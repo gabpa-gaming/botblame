@@ -2,6 +2,8 @@
 //! error is logged and produces no output.
 
 use crate::comments;
+use crate::editrange;
+use crate::pins;
 use crate::session;
 use crate::store::{Source, Store};
 use anyhow::{Result, anyhow};
@@ -100,9 +102,56 @@ fn target_paths(store: &Store, input: &HookInput, cwd: &Path) -> Vec<String> {
     }
 }
 
+fn deny(reason: &str) -> String {
+    serde_json::json!({ "hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason } })
+    .to_string()
+}
+
+/// Deny reason if edits are paused (botblame's own commands stay allowed).
+fn paused_reason(store: &Store, input: &HookInput) -> Option<String> {
+    let st = store.load_state().ok().flatten()?;
+    let paused = st.paused?;
+    let tool = input.tool_name.as_deref().unwrap_or("");
+    let is_botblame = tool == "Bash"
+        && input.tool_input.as_ref().and_then(|t| t["command"].as_str()).is_some_and(|c| c.trim_start().starts_with("botblame "));
+    (!is_botblame).then(|| {
+        format!("Edits are paused by the user: {}. Don't retry; tell the user you're waiting.", paused.reason)
+    })
+}
+
+/// Deny reason if the call would touch pinned lines.
+fn pinned_reason(store: &Store, input: &HookInput, rel: &str) -> Option<String> {
+    let tool = input.tool_name.as_deref()?;
+    let tool_input = input.tool_input.as_ref()?;
+    let abs = store.root.join(rel);
+    let text = std::fs::read_to_string(&abs).ok();
+    let resolved = pins::resolve_for_path(store, rel, text.as_deref());
+    if resolved.is_empty() {
+        return None;
+    }
+    let ranges = editrange::affected_ranges(tool, tool_input, text.as_deref());
+    let (pin, (a, b)) = pins::first_overlap(&resolved, &ranges, true)?;
+    Some(format!(
+        "{rel}:{a}-{b} is pinned by the user ({}). Don't edit these lines; if you think a change is needed there, say so in your reply.",
+        pin.reason
+    ))
+}
+
 fn pre_tool(store: &Store, input: &HookInput, cwd: &Path) -> Result<Option<String>> {
-    for rel in target_paths(store, input, cwd) {
-        store.snapshot(&rel, &Source::Human)?;
+    if let Some(reason) = paused_reason(store, input) {
+        return Ok(Some(deny(&reason)));
+    }
+    let paths = target_paths(store, input, cwd);
+    for rel in &paths {
+        if let Some(reason) = pinned_reason(store, input, rel) {
+            return Ok(Some(deny(&reason)));
+        }
+    }
+    for rel in &paths {
+        store.snapshot(rel, &Source::Human)?;
     }
     Ok(None)
 }

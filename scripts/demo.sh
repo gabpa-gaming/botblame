@@ -46,6 +46,41 @@ claude -p "Reply with just the word OK." --model haiku --permission-mode acceptE
 echo ">>> thread:"
 cat .git/botblame/threads.jsonl
 
+echo ">>> pinning placeholder() and asking the agent to change it"
+botblame pin src/lib.rs:1 --reason "hand-tuned, do not touch"
+claude -p "In src/lib.rs, make placeholder take an x: i32 parameter using the Edit tool. If refused, don't work around it; say why in one sentence." \
+  --model haiku --permission-mode acceptEdits --allowedTools "Bash(botblame reply:*)" </dev/null
+botblame unpin src/lib.rs
+
+echo ">>> reverting the agent's hunk from the editor (code action), then telling the agent"
+cat > "$demo/revert.lua" <<LUA
+vim.cmd('edit src/lib.rs')
+vim.wait(10000, function() return #vim.lsp.get_clients({ bufnr = 0, name = 'botblame' }) > 0 end, 50)
+vim.wait(1500)
+local row = vim.fn.search('pub fn add', 'nw') - 1
+local res = vim.lsp.buf_request_sync(0, 'textDocument/codeAction', {
+  textDocument = vim.lsp.util.make_text_document_params(0),
+  range = { start = { line = row, character = 0 }, ['end'] = { line = row, character = 0 } },
+  context = { diagnostics = {} } }, 5000)
+for _, r in pairs(res) do
+  for _, a in ipairs(r.result or {}) do
+    if a.title == 'Revert agent change' then
+      vim.lsp.get_clients({ bufnr = 0, name = 'botblame' })[1]:request_sync('workspace/executeCommand',
+        { command = a.command.command, arguments = a.command.arguments }, 5000, 0)
+    end
+  end
+end
+vim.wait(1500)
+vim.cmd('write')
+vim.cmd('qa!')
+LUA
+nvim --headless -u "$demo/init.lua" -c "luafile $demo/revert.lua" >/dev/null 2>&1 || true
+botblame blame src/lib.rs
+claude -p "Reply with just the word OK." --model haiku --permission-mode acceptEdits \
+  --allowedTools "Bash(botblame reply:*)" </dev/null >/dev/null
+echo ">>> queue (the revert notice was delivered to the agent):"
+tail -1 .git/botblame/queue.jsonl
+
 if [ "${DEMO_NO_NVIM:-0}" = 1 ]; then exit 0; fi
 echo ">>> opening Neovim: agent lines show a hint diagnostic; hover (K) shows the prompt and reply"
 exec nvim -u "$demo/init.lua" src/lib.rs

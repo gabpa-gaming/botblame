@@ -140,12 +140,12 @@ fn ask_code_action_queues_a_question() {
 
     let on_old = c.request("textDocument/codeAction", json!({ "textDocument": { "uri": uri(&path) },
         "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } }, "context": { "diagnostics": [] } }));
-    assert!(on_old.as_array().unwrap().is_empty(), "no Ask on a non-agent line");
+    let titles: Vec<&str> = on_old.as_array().unwrap().iter().map(|a| a["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["Pin lines (agent can't edit)"], "only Pin on a non-agent line");
 
     let acts = c.request("textDocument/codeAction", json!({ "textDocument": { "uri": uri(&path) },
         "range": { "start": { "line": 2, "character": 0 }, "end": { "line": 2, "character": 3 } }, "context": { "diagnostics": [] } }));
-    let a = &acts[0];
-    assert_eq!(a["title"], "Ask agent why");
+    let a = acts.as_array().unwrap().iter().find(|a| a["title"] == "Ask agent why").expect("Ask action");
     c.request("workspace/executeCommand", json!({ "command": a["command"]["command"], "arguments": a["command"]["arguments"] }));
     let q = repo.queue();
     assert_eq!(q.len(), 1);
@@ -163,7 +163,8 @@ fn hover_shows_the_thread() {
     c.open(&path, &text);
     let acts = c.request("textDocument/codeAction", json!({ "textDocument": { "uri": uri(&path) },
         "range": { "start": { "line": 2, "character": 0 }, "end": { "line": 2, "character": 0 } }, "context": { "diagnostics": [] } }));
-    c.request("workspace/executeCommand", json!({ "command": acts[0]["command"]["command"], "arguments": acts[0]["command"]["arguments"] }));
+    let ask = acts.as_array().unwrap().iter().find(|a| a["title"] == "Ask agent why").unwrap();
+    c.request("workspace/executeCommand", json!({ "command": ask["command"]["command"], "arguments": ask["command"]["arguments"] }));
     let id = repo.queue()[0]["id"].as_str().unwrap().to_string();
     repo.bb_ok(&["reply", &id, "Because the spec said so."]);
     let md = c.hover(&path, 2)["contents"]["value"].as_str().unwrap().to_string();
