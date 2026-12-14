@@ -62,3 +62,41 @@ Verified against Claude Code 2.1.335 with a capture hook before writing handlers
 - **Safety bug found by the invariant tests and fixed:** `git diff <commit>` against the working tree rewrites `.git/index` even with `GIT_OPTIONAL_LOCKS=0`. Diffs now run with `GIT_INDEX_FILE` pointing at a private copy of the user's index. (`git blame`, `ls-tree`, `cat-file`, `check-ignore` were verified not to touch the index.)
 - Tests: `tests/query.rs` (8, including read-only invariants and truncation) and Claude e2e 9 (the agent quoted a human-added marker it only knew from the injected context) pass.
 - Dogfooding note: most of this repo's source was written through Bash heredocs before Milestone 7's Bash attribution existed, and `UserPromptSubmit` hasn't fired in the session that is building this project (hooks were installed mid-session), so `botblame status` here shows `turn=0` agent snapshots and no sessions for the tracked Edit/Write calls.
+
+## Milestone 7: Bash edits and polish — DONE
+- `bash.rs`: pre-tool snapshots every dirty (modified or untracked, non-ignored; max 200) file that differs from the tip as human and records `(path, sha256)` in `.git/botblame/bash-pre/<tool_use_id or hash of session+command>.json`; post-tool snapshots whatever changed as agent and deletes the record. The "differs from the tip" prefilter is batched (one `ls-tree` and one `hash-object --stdin-paths`), so a call with 150 dirty files and no changes costs about 19 ms in a debug build.
+- Hunk inlay hints, `showAccepted` (via `initializationOptions`) and log rotation at 1 MB (tested) are in.
+- Zed dev extension in `editors/zed/` (`zed_extension_api` 0.7.0); `scripts/e2e.sh` builds it for `wasm32-wasip2` (installed with `rustup target add wasm32-wasip2`).
+- README is complete.
+- **Bug found by the dogfood check and fixed:** after the user commits, files the chain had never touched showed as `uncommitted`, and the agent's first edit to such a file claimed every line. Blame now reads `HEAD` for paths the chain hasn't touched, and the first snapshot of such a path is preceded by a `botblame baseline` commit holding `HEAD`'s version (blame reports it as old code, with the baseline commit's sha rather than the user's original commit).
+- Tests: `tests/bash.rs` (9), log rotation, the baseline regression, Claude e2e 8. Full `scripts/e2e.sh` with `BOTBLAME_E2E_CLAUDE=1` is green.
+
+## Milestone 8 (stretch) — NOT DONE
+Not started: the spec says to do it only if everything above is green, and the dogfood check is not (see below).
+
+## Final report
+
+### What works (all verified by tests that ran green on this machine)
+- Hooks (Edit/Write/MultiEdit/Bash attribution, queue delivery mid-run and at stop, pins and pause denies, prompt context injection), CLI (`init`, `status`, `blame`, `who`, `why`, `since-last-turn`, `reply`, `pin`, `unpin`, `pause`, `resume`, `clean`), language server (hover with prompt, reply and thread, diagnostics, inlay hints, code actions Accept/Revert/Ask/Pin/Unpin, `@agent` capture and `@agent pin`, change watching), Neovim and Zed setup, README.
+- Unit and integration tests: 46 unit tests plus 14 + 9 + 7 + 5 + 8 + 7 + 8 + 9 + 9 integration/LSP/e2e-harness tests in `cargo test`. Safety invariants (HEAD, refs, index hash, `git status`) are asserted in the hook, queue, control, query, bash and LSP tests.
+- Headless Neovim 0.12.7: 7/7 (diagnostics, hover, drift, hints, comment flow with a real `applyEdit`, revert, pin).
+- Real Claude Code 2.1.335 (`--model haiku`): all nine e2e tests pass (attribution + hover reply, second turn, stop delivery, mid-run delivery, pin, pause, revert notice, Bash edits, context injection).
+- Zed: the dev extension builds for `wasm32-wasip2`. It could not be run inside Zed (can't be driven headless); the README has a manual checklist.
+- `scripts/demo.sh` runs end to end: agent lines, hover data, an `@agent` question answered at stop, a pinned function the agent refused to change, a reverted hunk delivered to the agent. (Its final step opens Neovim interactively; `DEMO_NO_NVIM=1` skips it. The interactive part itself was not exercised by a human.)
+
+### What differed from the plan
+- `time` crate didn't resolve → hand-written ISO timestamps. `lsp-types` unused → plain JSON values.
+- Claude Code adds `prompt_id` (matches the transcript's `promptId`), `tool_use_id` and `last_assistant_message`; used for turn matching and Bash records.
+- `git diff <commit>` rewrites `.git/index` even with `GIT_OPTIONAL_LOCKS=0` → run against a private copy of the index (found by the safety invariants).
+- Chain base vs. later commits → baseline commits and per-path blame revision (above).
+- A paused repo still allows Bash commands starting with `botblame ` so the agent can reply.
+- Revert/accept granularity follows blame lines of one agent commit, as planned; a partial selection reverts the whole hunk and notifies the user.
+
+### What was NOT verified or does NOT pass
+- **No git remote exists** (`gh` isn't installed and no GitHub repo was given), so **nothing was pushed**; the "no refs/botblame on origin" leak check was skipped. All commits are local. To publish: `git remote add origin <url> && git push -u origin main`.
+- **The dogfood check (`scripts/dogfood_check.sh`) fails two items**, honestly reported:
+  1. `status` shows no session with recorded turns. Claude Code only fired the tool hooks mid-session after `botblame init` was run here; `UserPromptSubmit` never fired in the session that built this project (the user sent no further prompt after hooks were installed), so those edits are attributed to `turn=0` and no session file exists.
+  2. `src/comments.rs` (Milestone 4) has no agent lines: it, like most of the code, was written through Bash heredocs before Bash attribution existed (Milestone 7). Files written with the Write/Edit tools after dogfooding began (e.g. `src/query.rs`, `src/bash.rs`) do blame to the agent (as `turn 0`), and files from before dogfooding blame to real commits (`src/git.rs`). Sending a normal prompt in a session where the hooks are already installed fixes (1) going forward.
+- Milestone 8 (multiple agents, MCP server) was not attempted.
+- Latency (release build): post-tool on a 2,000-line file in a repo with 1,001 commits ≈ 17–18 ms (target < 100 ms). Bash pre+post with 150 dirty files and no change ≈ 19 ms (debug build). Bash with many files changing was not benchmarked.
+- Environment changes made outside the repo: `botblame` installed with `cargo install` and symlinked into `~/.local/bin`; the rustup target `wasm32-wasip2` was added; hooks were installed in this repo's `.claude/settings.local.json` (git-ignored).

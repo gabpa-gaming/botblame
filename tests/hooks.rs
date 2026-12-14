@@ -258,3 +258,36 @@ fn latency_post_tool_large_file() {
         eprintln!("WARNING: above the 100 ms target");
     }
 }
+
+#[test]
+fn log_is_rotated_at_one_megabyte() {
+    let repo = Repo::with_files(&[("a.txt", "x\n")]);
+    repo.bb_ok(&["init", "--yes"]);
+    std::fs::write(repo.root.join(".git/botblame/log"), vec![b'x'; 1_100_000]).unwrap();
+    repo.hook_raw("pre-tool", b"{broken"); // logs one line
+    let dir = repo.root.join(".git/botblame");
+    assert_eq!(std::fs::metadata(dir.join("log.1")).unwrap().len(), 1_100_000);
+    assert!(std::fs::metadata(dir.join("log")).unwrap().len() < 1000);
+}
+
+#[test]
+fn files_committed_after_the_chain_started_blame_to_history() {
+    let repo = Repo::with_files(&[("a.txt", "one\n")]);
+    repo.prompt(SESSION, "p");
+    repo.agent_edit(SESSION, "a.txt", || repo.write("a.txt", "one\ntwo\n"));
+    // The user commits new work after botblame started.
+    repo.write("later.txt", "x\ny\n");
+    repo.git(&["add", "later.txt"]);
+    repo.git(&["-c", "user.name=Dev", "-c", "user.email=d@e", "commit", "-qm", "later"]);
+    assert_eq!(repo.owners("later.txt"), ["old", "old"]);
+    // A hook on a file that is clean against HEAD must not turn it into a human file.
+    repo.tool("pre-tool", SESSION, "Edit", "later.txt");
+    assert_eq!(repo.git(&["log", "-1", "--format=%s", "refs/botblame/live"]), "botblame baseline");
+    assert_eq!(repo.owners("later.txt"), ["old", "old"]);
+    let tip = repo.tip();
+    repo.tool("pre-tool", SESSION, "Edit", "later.txt");
+    assert_eq!(repo.tip(), tip, "seeded once");
+    // Once the agent edits it, the chain takes over and old lines stay old.
+    repo.agent_edit(SESSION, "later.txt", || repo.write("later.txt", "x\ny\nz\n"));
+    assert_eq!(repo.owners("later.txt"), ["old", "old", "agent t1"]);
+}

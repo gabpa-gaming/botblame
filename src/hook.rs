@@ -1,6 +1,7 @@
 //! Claude Code hook event handlers. Never break the agent: any internal
 //! error is logged and produces no output.
 
+use crate::bash;
 use crate::comments;
 use crate::editrange;
 use crate::pins;
@@ -164,7 +165,19 @@ fn pre_tool(store: &Store, input: &HookInput, cwd: &Path) -> Result<Option<Strin
     for rel in &paths {
         store.snapshot(rel, &Source::Human)?;
     }
+    if let Some(key) = bash_key(input) {
+        store.with_lock(|| bash::pre_locked(store, &key))?;
+    }
     Ok(None)
+}
+
+/// Record key for a Bash call (`None` for any other tool).
+fn bash_key(input: &HookInput) -> Option<String> {
+    if input.tool_name.as_deref() != Some("Bash") {
+        return None;
+    }
+    let command = input.tool_input.as_ref().and_then(|t| t["command"].as_str()).unwrap_or("");
+    Some(bash::key_for(input.tool_use_id.as_deref(), session_id(input), command))
 }
 
 fn block(reason: &str) -> String {
@@ -186,6 +199,9 @@ fn post_tool(store: &Store, input: &HookInput, cwd: &Path) -> Result<Option<Stri
         let src = Source::Agent { session: id.to_string(), turn: session::current_turn(store, id) };
         for rel in &paths {
             store.snapshot_locked(rel, &src)?;
+        }
+        if let Some(key) = bash_key(input) {
+            bash::post_locked(store, &key, &src)?;
         }
         deliver(store, input, "post-tool")
     })

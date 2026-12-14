@@ -30,11 +30,15 @@ struct Run {
 
 /// Run `claude -p` headlessly in `repo` with the botblame binary on PATH.
 fn claude(repo: &Repo, prompt: &str, resume: Option<&str>) -> Run {
+    claude_with(repo, prompt, resume, "Bash(botblame reply:*)")
+}
+
+fn claude_with(repo: &Repo, prompt: &str, resume: Option<&str>, allowed_tools: &str) -> Run {
     let bin_dir = Path::new(BIN).parent().unwrap();
     let path = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
     let mut cmd = Command::new("timeout");
     cmd.args(["300", "claude", "-p", prompt, "--model", "haiku", "--permission-mode", "acceptEdits",
-        "--allowedTools", "Bash(botblame reply:*)", "--output-format", "json"]);
+        "--allowedTools", allowed_tools, "--output-format", "json"]);
     if let Some(id) = resume {
         cmd.args(["--resume", id]);
     }
@@ -231,4 +235,20 @@ fn context_injection() {
     let s = session_json(&repo, &sid);
     let transcript = std::fs::read_to_string(s["transcript_path"].as_str().unwrap()).unwrap_or_default();
     assert!(transcript.contains("since your last turn"), "injected context missing from the transcript");
+}
+
+/// 8. Bash edits: a change made with `sed` through Bash is attributed to the agent.
+#[test]
+fn bash_edits_are_attributed() {
+    e2e!();
+    let repo = Repo::with_files(&[("src/lib.rs", "pub fn placeholder() {}\npub fn keep() {}\n")]);
+    repo.bb_ok(&["init", "--yes"]);
+    // A human edit that is dirty when the command runs must stay human.
+    repo.write("notes.txt", "my own notes\n");
+    claude_with(&repo,
+        "Use only the Bash tool with `sed -i` to rename the function `placeholder` to `renamed` in src/lib.rs. Do not use the Edit or Write tools. Reply with one short sentence.",
+        None, "Bash(sed:*) Bash(botblame reply:*)");
+    assert!(repo.read("src/lib.rs").contains("fn renamed()"), "{}", repo.read("src/lib.rs"));
+    assert_eq!(repo.owners("src/lib.rs"), ["agent t1", "old"]);
+    assert_eq!(repo.owners("notes.txt"), ["human"]);
 }

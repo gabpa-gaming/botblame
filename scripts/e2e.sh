@@ -22,6 +22,13 @@ for t in tests/e2e/nvim/test_*.lua; do
   if [ $rc -eq 0 ]; then echo "ok   nvim/$name"; else echo "FAIL nvim/$name"; fail=1; fi
 done
 
+# Zed can't be driven headless: check the dev extension builds for the wasm target.
+if (cd editors/zed && cargo build --release --quiet --target wasm32-wasip2 2>/dev/null); then
+  echo "ok   zed extension builds (wasm32-wasip2)"
+else
+  echo "FAIL zed extension build (needs: rustup target add wasm32-wasip2)"; fail=1
+fi
+
 if [ "${BOTBLAME_E2E_CLAUDE:-0}" = 1 ]; then
   if cargo test --release --quiet --test claude_e2e -- --test-threads=1; then
     echo "ok   claude e2e"

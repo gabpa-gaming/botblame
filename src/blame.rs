@@ -128,7 +128,7 @@ pub fn blame_buffer(
     if n == 0 {
         return Ok(vec![]);
     }
-    let Some(rev) = store.blame_rev() else {
+    let Some(rev) = store.blame_rev_for(path) else {
         return Ok(all_uncommitted(n, range));
     };
     if store.git.raw(&["cat-file", "-e", &format!("{rev}:{path}")], None, &[])?.status != 0 {
@@ -184,7 +184,7 @@ const CACHE_SIZE: usize = 64;
 pub fn blame_cached(store: &Store, path: &str, contents: &[u8]) -> Result<Arc<Vec<BlameLine>>> {
     let key = (
         path.to_string(),
-        store.blame_rev().unwrap_or_default(),
+        store.blame_rev_for(path).unwrap_or_default(),
         sha256_hex(contents),
     );
     let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));

@@ -27,6 +27,8 @@ pub struct State {
 /// Who a snapshot is attributed to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
+    /// HEAD's version of a path, seeded so unchanged lines stay "old".
+    Baseline,
     Human,
     Agent { session: String, turn: u32 },
 }
@@ -34,6 +36,7 @@ pub enum Source {
 impl Source {
     pub fn message(&self) -> String {
         match self {
+            Source::Baseline => "botblame baseline".into(),
             Source::Human => "botblame human".into(),
             Source::Agent { session, turn } => {
                 format!("botblame agent session={session} turn={turn}")
@@ -134,10 +137,28 @@ impl Store {
         self.git.try_out(&["rev-parse", "--verify", "-q", &format!("{LIVE_REF}^{{commit}}")])
     }
 
-    /// The revision blame should run against: chain tip, else HEAD, else none.
-    pub fn blame_rev(&self) -> Option<String> {
-        self.tip()
-            .or_else(|| self.git.try_out(&["rev-parse", "--verify", "-q", "HEAD^{commit}"]))
+    /// Does the chain hold a snapshot of `path` (after the base)?
+    pub fn chain_touches(&self, path: &str) -> bool {
+        let Some(tip) = self.tip() else { return false };
+        let range = match self.load_state().ok().flatten().and_then(|s| s.base) {
+            Some(base) => format!("{base}..{tip}"),
+            None => tip,
+        };
+        self.git
+            .try_out(&["rev-list", "-n1", &range, "--", path])
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    /// The revision to blame `path` against: the chain tip when the chain has
+    /// snapshotted the path, else `HEAD`. (The chain's tree is built from the
+    /// `HEAD` of its start, so for untouched paths it would miss commits the
+    /// user made since.)
+    pub fn blame_rev_for(&self, path: &str) -> Option<String> {
+        if self.chain_touches(path) {
+            self.tip()
+        } else {
+            self.git.try_out(&["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+        }
     }
 
     /// Entry `(mode, blob)` of `path` in the tree of `rev`.
@@ -165,18 +186,24 @@ impl Store {
 
     /// Snapshot `rel` (worktree content) as a new chain commit. Returns `None`
     /// when the blob already equals the tip's. Caller holds the lock.
+    ///
+    /// The chain's tree is built from the `HEAD` of its start. When the user
+    /// has committed since, a path the chain never touched is first seeded
+    /// with `HEAD`'s version (a `botblame baseline` commit, which blame
+    /// reports as old code) so lines the snapshot doesn't change keep their
+    /// place in history instead of becoming the snapshot's.
     pub fn snapshot_locked(&self, rel: &str, src: &Source) -> Result<Option<String>> {
         let st = self.ensure_state_locked()?;
-        let tip = self.tip();
-        let parent = tip.clone().or(st.base.clone());
+        let mut tip = self.tip();
+        let mut parent = tip.clone().or(st.base.clone());
         let abs = self.root.join(rel);
+        let abs_s = abs.to_str().context("non-utf8 path")?;
         let meta = fs::metadata(&abs).ok().filter(|m| m.is_file());
 
         let current = match &parent {
             Some(p) => self.tree_entry(p, rel)?,
             None => None,
         };
-        let abs_s = abs.to_str().context("non-utf8 path")?;
         let new_entry = match &meta {
             Some(m) => {
                 let blob = self.git.out(&["hash-object", "--no-filters", "--", abs_s])?;
@@ -188,24 +215,55 @@ impl Store {
             return Ok(None);
         }
 
+        if !self.chain_touches(rel) {
+            let head = self.git.try_out(&["rev-parse", "--verify", "-q", "HEAD^{commit}"]);
+            if let Some(h) = head.map(|h| self.tree_entry(&h, rel)).transpose()?.flatten() {
+                if Some(&h) != current.as_ref() {
+                    let c = self.commit_entry(&tip, &parent, rel, &Some(h.clone()), &Source::Baseline.message())?;
+                    tip = Some(c.clone());
+                    parent = Some(c.clone());
+                    if new_entry.as_ref() == Some(&h) {
+                        return Ok(Some(c)); // the file is plain history: the baseline is the snapshot
+                    }
+                }
+            }
+        }
+
+        let entry = match &new_entry {
+            Some((mode, _)) => {
+                // Write the blob for real; its sha is what the commit records.
+                let blob = self.git.out(&["hash-object", "-w", "--no-filters", "--", abs_s])?;
+                Some((mode.clone(), blob))
+            }
+            None => None,
+        };
+        Ok(Some(self.commit_entry(&tip, &parent, rel, &entry, &src.message())?))
+    }
+
+    /// Commit `parent`'s tree with `rel` set to `entry` (or removed) and move
+    /// the live ref from `tip` to it. The blob must exist already.
+    fn commit_entry(
+        &self,
+        tip: &Option<String>,
+        parent: &Option<String>,
+        rel: &str,
+        entry: &Option<(String, String)>,
+        msg: &str,
+    ) -> Result<String> {
         let index = self.dir.join("index");
         let index_s = index.to_str().context("non-utf8 path")?;
         let ienv = [("GIT_INDEX_FILE", index_s)];
-        match &parent {
+        match parent {
             Some(p) => self.git.run(&["read-tree", p], None, &ienv)?,
             None => self.git.run(&["read-tree", "--empty"], None, &ienv)?,
         };
-        match &new_entry {
-            Some((mode, _)) => {
-                // Write the blob for real, then register it in the private index.
-                let blob = self.git.out(&["hash-object", "-w", "--no-filters", "--", abs_s])?;
+        match entry {
+            Some((mode, blob)) => {
                 let ci = format!("{mode},{blob},{rel}");
-                self.git
-                    .run(&["update-index", "--add", "--cacheinfo", &ci], None, &ienv)?;
+                self.git.run(&["update-index", "--add", "--cacheinfo", &ci], None, &ienv)?;
             }
             None => {
-                self.git
-                    .run(&["update-index", "--force-remove", "--", rel], None, &ienv)?;
+                self.git.run(&["update-index", "--force-remove", "--", rel], None, &ienv)?;
             }
         }
         let tree = String::from_utf8_lossy(&self.git.run(&["write-tree"], None, &ienv)?)
@@ -221,19 +279,17 @@ impl Store {
             ("GIT_COMMITTER_EMAIL", "botblame@localhost"),
             ("GIT_COMMITTER_DATE", when.as_str()),
         ];
-        let msg = src.message();
         let mut args = vec!["-c", "commit.gpgsign=false", "commit-tree", tree.as_str()];
-        if let Some(p) = &parent {
+        if let Some(p) = parent {
             args.extend(["-p", p.as_str()]);
         }
-        args.extend(["-m", msg.as_str()]);
+        args.extend(["-m", msg]);
         let commit = String::from_utf8_lossy(&self.git.run(&args, None, &cenv)?)
             .trim()
             .to_string();
         let old = tip.as_deref().unwrap_or("");
-        self.git
-            .run(&["update-ref", LIVE_REF, &commit, old], None, &[])?;
-        Ok(Some(commit))
+        self.git.run(&["update-ref", LIVE_REF, &commit, old], None, &[])?;
+        Ok(commit)
     }
 
     // ---- paths --------------------------------------------------------
