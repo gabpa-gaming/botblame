@@ -6,6 +6,7 @@ mod git;
 mod hook;
 mod lsp;
 mod pins;
+mod query;
 mod review;
 mod session;
 mod store;
@@ -35,6 +36,27 @@ enum Cmd {
     Blame { path: String },
     /// Chain, sessions, queue, pins, unaccepted agent lines
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Owner of each line: agent (session, turn), human, old or uncommitted
+    Who {
+        /// path or path:start-end
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The prompt, reply and thread behind a line
+    Why {
+        /// path:line
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diff of the human's changes since the session's previous turn
+    SinceLastTurn {
+        #[arg(long)]
+        session: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -89,6 +111,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Hook { .. } => unreachable!(),
         Cmd::Blame { path } => cli::blame_cmd(&cli::open_store()?, &path),
         Cmd::Status { json } => cli::status(&cli::open_store()?, json),
+        Cmd::Who { target, json } => cli::who(&cli::open_store()?, &target, json),
+        Cmd::Why { target, json } => cli::why(&cli::open_store()?, &target, json),
+        Cmd::SinceLastTurn { session, json } => cli::since_last_turn(&cli::open_store()?, session.as_deref(), json),
         Cmd::Pin { target, reason } => cli::pin(&cli::open_store()?, &target, reason.as_deref()),
         Cmd::Unpin { target } => cli::unpin(&cli::open_store()?, &target),
         Cmd::Pause { reason } => cli::pause(&cli::open_store()?, reason.as_deref()),

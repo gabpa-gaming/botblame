@@ -4,6 +4,7 @@
 use crate::comments;
 use crate::editrange;
 use crate::pins;
+use crate::query;
 use crate::session;
 use crate::store::{Source, Store};
 use anyhow::{Result, anyhow};
@@ -73,17 +74,27 @@ fn session_id(input: &HookInput) -> &str {
 
 fn user_prompt(store: &Store, input: &HookInput) -> Result<Option<String>> {
     let id = session_id(input);
-    store.with_lock(|| {
-        store.ensure_state_locked()?;
-        session::begin_turn_locked(
+    // The tip when the turn starts is the end of the previous turn: the
+    // baseline for "what did the human change since".
+    let (turn, base) = store.with_lock(|| {
+        let st = store.ensure_state_locked()?;
+        let base = store.tip().or(st.base);
+        let n = session::begin_turn_locked(
             store,
             id,
             input.transcript_path.as_deref(),
             input.prompt.as_deref().unwrap_or(""),
             input.prompt_id.as_deref(),
-        )
+        )?;
+        Ok((n, base))
     })?;
-    Ok(None)
+    let context = query::prompt_context(store, base.as_deref(), turn == 1)?;
+    Ok(context.map(|c| {
+        serde_json::json!({ "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": c } })
+        .to_string()
+    }))
 }
 
 /// Repo-relative paths a file-editing tool call targets.

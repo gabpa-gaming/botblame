@@ -213,3 +213,22 @@ fn revert_notice_reaches_the_agent() {
     let transcript = std::fs::read_to_string(s["transcript_path"].as_str().unwrap()).unwrap_or_default();
     assert!(transcript.contains("REVERTED your change"), "the agent's transcript should contain the notice");
 }
+
+/// 9. Context injection: after a human edit, the next prompt carries the
+/// since-last-turn summary and the agent can quote the edited line.
+#[test]
+fn context_injection() {
+    e2e!();
+    let repo = lib_repo();
+    let r1 = claude(&repo, TURN1, None);
+    let edited = repo.read("src/lib.rs").replacen("pub fn placeholder() {}", "pub fn placeholder() { /* HUMAN_MARKER_7Q */ }", 1);
+    repo.write("src/lib.rs", &edited);
+    let r2 = claude(&repo,
+        "Do not use any tools. The botblame context attached to this prompt lists what the user changed since your last turn. Quote the exact comment text the user added, and nothing else.",
+        Some(&r1.session_id));
+    assert!(r2.result.contains("HUMAN_MARKER_7Q"), "agent could not quote the human edit: {}", r2.result);
+    let sid = if r2.session_id.is_empty() { r1.session_id } else { r2.session_id };
+    let s = session_json(&repo, &sid);
+    let transcript = std::fs::read_to_string(s["transcript_path"].as_str().unwrap()).unwrap_or_default();
+    assert!(transcript.contains("since your last turn"), "injected context missing from the transcript");
+}

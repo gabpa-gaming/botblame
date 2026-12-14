@@ -86,6 +86,7 @@ pub fn init(store: &Store, yes: bool) -> Result<()> {
         println!("hooks installed in {}", path.display());
     }
     println!("botblame initialised (chain base: {})", store.load_state()?.and_then(|s| s.base).unwrap_or_else(|| "none".into()));
+    println!("\nAdd this to your project's CLAUDE.md so the agent knows how to use it:\n\n{}", crate::query::CLAUDE_MD_SNIPPET);
     Ok(())
 }
 
@@ -140,6 +141,27 @@ pub fn unpin(store: &Store, arg: &str) -> Result<()> {
         bail!("no matching pin");
     }
     println!("removed {n} pin(s)");
+    Ok(())
+}
+
+pub fn who(store: &Store, target: &str, json_out: bool) -> Result<()> {
+    let (path, range) = split_range(target);
+    println!("{}", crate::query::who(store, &rel_arg(store, &path)?, range, json_out)?);
+    Ok(())
+}
+
+pub fn why(store: &Store, target: &str, json_out: bool) -> Result<()> {
+    let (path, range) = split_range(target);
+    let Some((line, _)) = range else { bail!("usage: botblame why <path>:<line>") };
+    println!("{}", crate::query::why(store, &rel_arg(store, &path)?, line, json_out)?);
+    Ok(())
+}
+
+pub fn since_last_turn(store: &Store, session: Option<&str>, json_out: bool) -> Result<()> {
+    let out = crate::query::since_last_turn(store, session, json_out)?;
+    if !out.is_empty() {
+        println!("{out}");
+    }
     Ok(())
 }
 
