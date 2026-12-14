@@ -23,6 +23,8 @@ cd your-repo
 botblame init                 # shows the hook config, asks, writes .claude/settings.local.json
 ```
 
+`scripts/install.sh` installs system-wide instead (default `/usr/local/bin`, uses `sudo` only if needed; `PREFIX=$HOME/.local scripts/install.sh` for a per-user install, `scripts/install.sh --uninstall` to remove).
+
 `botblame init --yes` skips the question. It is idempotent and keeps your existing settings. It also prints the snippet for your project's `CLAUDE.md` (below).
 
 ## Editor setup
