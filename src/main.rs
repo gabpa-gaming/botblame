@@ -1,0 +1,71 @@
+mod blame;
+mod cli;
+mod git;
+mod hook;
+mod session;
+mod store;
+mod util;
+
+use clap::{Parser, Subcommand};
+use std::io::{Read, Write};
+
+#[derive(Parser)]
+#[command(name = "botblame", version, about = "Line-level blame and steering for AI coding agents")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create .git/botblame/ and install Claude Code hooks
+    Init {
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Called by Claude Code (user-prompt, pre-tool, post-tool, stop)
+    Hook { event: String },
+    /// Like `git blame`, with an owner column
+    Blame { path: String },
+    /// Chain, sessions, queue, pins, unaccepted agent lines
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete refs/botblame/* and .git/botblame/
+    Clean {
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    // Hooks must never fail: swallow every error and panic, always exit 0.
+    if let Cmd::Hook { event } = &cli.cmd {
+        let mut buf = Vec::new();
+        let _ = std::io::stdin().read_to_end(&mut buf);
+        let event = event.clone();
+        let out = std::panic::catch_unwind(move || {
+            hook::parse_event(&event).ok().and_then(|e| hook::run(e, &buf))
+        });
+        if let Ok(Some(text)) = out {
+            let _ = writeln!(std::io::stdout(), "{text}");
+        }
+        return;
+    }
+    if let Err(e) = run(cli) {
+        eprintln!("botblame: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> anyhow::Result<()> {
+    match cli.cmd {
+        Cmd::Init { yes } => cli::init(&cli::open_store()?, yes),
+        Cmd::Hook { .. } => unreachable!(),
+        Cmd::Blame { path } => cli::blame_cmd(&cli::open_store()?, &path),
+        Cmd::Status { json } => cli::status(&cli::open_store()?, json),
+        Cmd::Clean { yes } => cli::clean(&cli::open_store()?, yes),
+    }
+}

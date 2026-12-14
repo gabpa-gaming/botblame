@@ -1,0 +1,192 @@
+//! Command implementations for the non-hook, non-LSP subcommands.
+
+use crate::blame::{self, Owner, blame_buffer, hunks, owner_label};
+use crate::session;
+use crate::store::{Store, require_init};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+pub const HOOK_CMDS: [(&str, Option<&str>, &str); 4] = [
+    ("UserPromptSubmit", None, "botblame hook user-prompt"),
+    ("PreToolUse", Some("Edit|Write|MultiEdit|Bash"), "botblame hook pre-tool"),
+    ("PostToolUse", Some("Edit|Write|MultiEdit|Bash"), "botblame hook post-tool"),
+    ("Stop", None, "botblame hook stop"),
+];
+
+fn confirm(question: &str) -> bool {
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut s = String::new();
+    std::io::stdin().lock().read_line(&mut s).is_ok() && matches!(s.trim(), "y" | "Y" | "yes")
+}
+
+/// Merge botblame's hooks into a settings object without dropping anything.
+/// Idempotent: a hook whose command is already present is not added again.
+pub fn merge_hooks(mut settings: Value) -> Value {
+    if !settings.is_object() {
+        settings = json!({});
+    }
+    let hooks = settings
+        .as_object_mut()
+        .unwrap()
+        .entry("hooks")
+        .or_insert_with(|| json!({}));
+    if !hooks.is_object() {
+        *hooks = json!({});
+    }
+    for (event, matcher, cmd) in HOOK_CMDS {
+        let arr = hooks
+            .as_object_mut()
+            .unwrap()
+            .entry(event)
+            .or_insert_with(|| json!([]));
+        if !arr.is_array() {
+            *arr = json!([]);
+        }
+        let present = arr.as_array().unwrap().iter().any(|g| {
+            g["hooks"]
+                .as_array()
+                .is_some_and(|hs| hs.iter().any(|h| h["command"] == cmd))
+        });
+        if !present {
+            let mut group = json!({ "hooks": [{ "type": "command", "command": cmd }] });
+            if let Some(m) = matcher {
+                group["matcher"] = json!(m);
+            }
+            arr.as_array_mut().unwrap().push(group);
+        }
+    }
+    settings
+}
+
+pub fn init(store: &Store, yes: bool) -> Result<()> {
+    store.with_lock(|| store.ensure_state_locked())?;
+    let path = store.root.join(".claude/settings.local.json");
+    let existing: Value = match std::fs::read(&path) {
+        Ok(b) => serde_json::from_slice(&b)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?,
+        Err(_) => json!({}),
+    };
+    let merged = merge_hooks(existing.clone());
+    if merged == existing {
+        println!("hooks already installed in {}", path.display());
+    } else {
+        let text = serde_json::to_string_pretty(&merged)?;
+        if !yes {
+            println!("botblame will write this to {}:\n{text}", path.display());
+            if !confirm("Proceed?") {
+                bail!("aborted");
+            }
+        }
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(&path, text + "\n")?;
+        println!("hooks installed in {}", path.display());
+    }
+    println!("botblame initialised (chain base: {})", store.load_state()?.and_then(|s| s.base).unwrap_or_else(|| "none".into()));
+    Ok(())
+}
+
+pub fn clean(store: &Store, yes: bool) -> Result<()> {
+    if !yes && !confirm("Delete refs/botblame/* and .git/botblame/?") {
+        bail!("aborted");
+    }
+    store.clean()?;
+    println!("botblame data removed (hooks in .claude/settings.local.json were left in place)");
+    Ok(())
+}
+
+fn rel_arg(store: &Store, path: &str) -> Result<String> {
+    let cwd = std::env::current_dir()?;
+    store
+        .rel_path(&cwd, path)
+        .with_context(|| format!("{path} is outside the repository"))
+}
+
+pub fn blame_cmd(store: &Store, path: &str) -> Result<()> {
+    let rel = rel_arg(store, path)?;
+    let contents = std::fs::read(store.root.join(&rel))?;
+    let lines = blame_buffer(store, &rel, &contents, None)?;
+    let text = String::from_utf8_lossy(&contents);
+    let mut out = std::io::stdout().lock();
+    for (bl, src) in lines.iter().zip(text.split_inclusive('\n')) {
+        let _ = writeln!(out, "{:<12} {:>5}  {}", owner_label(&bl.owner), bl.line, src.trim_end_matches(['\n', '\r']));
+    }
+    Ok(())
+}
+
+pub fn status(store: &Store, json_out: bool) -> Result<()> {
+    let st = store.load_state()?;
+    let tip = store.tip();
+    let sessions = session::list(store);
+
+    // Unaccepted agent lines per file (files the chain has touched).
+    let mut per_file: BTreeMap<String, u32> = BTreeMap::new();
+    if let (Some(tip), Some(st)) = (&tip, &st) {
+        let names = match &st.base {
+            Some(b) => store.git.run(&["diff-tree", "-r", "--name-only", "-z", b, tip], None, &[])?,
+            None => store.git.run(&["ls-tree", "-r", "--name-only", "-z", tip], None, &[])?,
+        };
+        for name in String::from_utf8_lossy(&names).split('\0').filter(|n| !n.is_empty()) {
+            let Ok(contents) = std::fs::read(store.root.join(name)) else { continue };
+            let lines = blame::blame_buffer(store, name, &contents, None)?;
+            let n: u32 = hunks(&lines).iter().map(|h| h.end - h.start + 1).sum();
+            if n > 0 {
+                per_file.insert(name.to_string(), n);
+            }
+        }
+    }
+
+    if json_out {
+        let v = json!({
+            "initialised": st.is_some(),
+            "base": st.as_ref().and_then(|s| s.base.clone()),
+            "tip": tip,
+            "paused": st.as_ref().and_then(|s| s.paused.clone()),
+            "sessions": sessions.iter().map(|s| json!({
+                "session_id": s.session_id, "turns": s.turns.len() })).collect::<Vec<_>>(),
+            "agent_lines": per_file,
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    let Some(st) = st else {
+        println!("botblame is not initialised here");
+        return Ok(());
+    };
+    println!("base:    {}", st.base.as_deref().unwrap_or("none (empty repo at init)"));
+    println!("tip:     {}", tip.as_deref().unwrap_or("none (no snapshots yet)"));
+    match &st.paused {
+        Some(p) => println!("paused:  yes — {} (since {})", p.reason, p.since),
+        None => println!("paused:  no"),
+    }
+    println!("sessions: {}", sessions.len());
+    for s in &sessions {
+        println!("  {}  {} turn(s)", s.session_id, s.turns.len());
+    }
+    println!("agent lines per file:");
+    if per_file.is_empty() {
+        println!("  (none)");
+    }
+    for (f, n) in &per_file {
+        println!("  {f}: {n}");
+    }
+    Ok(())
+}
+
+/// Used by tests and other modules: count of agent lines owned by `Owner::Agent`.
+pub fn agent_line_count(lines: &[blame::BlameLine]) -> usize {
+    lines.iter().filter(|l| matches!(l.owner, Owner::Agent { .. })).count()
+}
+
+pub fn open_store() -> Result<Store> {
+    Store::discover(Path::new("."))
+}
+
+pub fn open_initialised() -> Result<Store> {
+    let s = open_store()?;
+    require_init(&s)?;
+    Ok(s)
+}
