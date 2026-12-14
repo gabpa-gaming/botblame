@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 //! Test helpers: temporary repos, hook payloads, safety invariants.
 
+pub mod lsp_client;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};

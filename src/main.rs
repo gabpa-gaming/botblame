@@ -2,6 +2,7 @@ mod blame;
 mod cli;
 mod git;
 mod hook;
+mod lsp;
 mod session;
 mod store;
 mod util;
@@ -32,6 +33,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Run the language server on stdio
+    Lsp,
     /// Delete refs/botblame/* and .git/botblame/
     Clean {
         #[arg(long)]
@@ -66,6 +69,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Hook { .. } => unreachable!(),
         Cmd::Blame { path } => cli::blame_cmd(&cli::open_store()?, &path),
         Cmd::Status { json } => cli::status(&cli::open_store()?, json),
+        Cmd::Lsp => lsp::run(),
         Cmd::Clean { yes } => cli::clean(&cli::open_store()?, yes),
     }
 }

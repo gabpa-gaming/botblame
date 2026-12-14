@@ -1,0 +1,12 @@
+package.path = os.getenv('BB_TESTS') .. '/?.lua;' .. package.path
+local t = require('common')
+t.run(function()
+  t.open('a.txt')
+  t.wait(function() return #vim.diagnostic.get(0) > 0 end, 'no diagnostics')
+  local d = vim.diagnostic.get(0)
+  t.check(#d == 1, 'expected 1 diagnostic, got ' .. #d)
+  t.check(d[1].source == 'botblame', 'source: ' .. tostring(d[1].source))
+  t.check(d[1].severity == vim.diagnostic.severity.HINT, 'severity')
+  t.check(d[1].lnum == 1 and d[1].end_lnum == 2, 'range ' .. d[1].lnum .. '-' .. d[1].end_lnum)
+  t.check(d[1].message == 'agent · turn 1', d[1].message)
+end)
