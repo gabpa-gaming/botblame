@@ -1,6 +1,7 @@
 //! Claude Code hook event handlers. Never break the agent: any internal
 //! error is logged and produces no output.
 
+use crate::comments;
 use crate::session;
 use crate::store::{Source, Store};
 use anyhow::{Result, anyhow};
@@ -60,7 +61,7 @@ fn handle(store: &Store, event: Event, input: &HookInput, cwd: &Path) -> Result<
         Event::UserPrompt => user_prompt(store, input),
         Event::PreTool => pre_tool(store, input, cwd),
         Event::PostTool => post_tool(store, input, cwd),
-        Event::Stop => Ok(None),
+        Event::Stop => stop(store, input),
     }
 }
 
@@ -106,20 +107,37 @@ fn pre_tool(store: &Store, input: &HookInput, cwd: &Path) -> Result<Option<Strin
     Ok(None)
 }
 
+fn block(reason: &str) -> String {
+    serde_json::json!({ "decision": "block", "reason": reason }).to_string()
+}
+
+/// Deliver pending queue items, if any, as a block decision.
+fn deliver(store: &Store, input: &HookInput, via: &str) -> Result<Option<String>> {
+    let id = session_id(input);
+    let turn = session::current_turn(store, id);
+    let items = comments::deliver_pending_locked(store, id, turn, via)?;
+    Ok((!items.is_empty()).then(|| block(&comments::format_delivery(&items))))
+}
+
 fn post_tool(store: &Store, input: &HookInput, cwd: &Path) -> Result<Option<String>> {
     let id = session_id(input);
     let paths = target_paths(store, input, cwd);
-    if paths.is_empty() {
-        return Ok(None);
-    }
     store.with_lock(|| {
         let src = Source::Agent { session: id.to_string(), turn: session::current_turn(store, id) };
         for rel in &paths {
             store.snapshot_locked(rel, &src)?;
         }
-        Ok::<_, anyhow::Error>(())
-    })?;
-    Ok(None)
+        deliver(store, input, "post-tool")
+    })
+}
+
+/// Pending feedback keeps the agent working; with nothing pending the stop is
+/// allowed (also when `stop_hook_active`, so there are no loops).
+fn stop(store: &Store, input: &HookInput) -> Result<Option<String>> {
+    if comments::read_queue(store).iter().all(|i| i.status != "pending") {
+        return Ok(None);
+    }
+    store.with_lock(|| deliver(store, input, "stop"))
 }
 
 pub fn parse_event(name: &str) -> Result<Event> {

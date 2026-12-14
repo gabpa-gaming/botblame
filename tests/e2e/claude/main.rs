@@ -115,3 +115,39 @@ fn second_turn() {
     assert!(owners.iter().any(|o| o == "agent t1"), "{owners:?}");
     assert!(owners.iter().any(|o| o == "agent t2"), "{owners:?}\n(resumed session id {sid} vs {})", r1.session_id);
 }
+
+/// 3. Stop delivery: a queued question is delivered when the agent tries to
+/// stop, the agent runs `botblame reply`, and the reply lands in threads.jsonl.
+#[test]
+fn stop_delivery() {
+    e2e!();
+    let repo = lib_repo();
+    repo.add_queue_item("e2e001", "comment", "src/lib.rs", 1, "pub fn placeholder() {}",
+        "What is this function for? Answer without changing any code.");
+    claude(&repo, "Reply with just the word OK. Do not use any tools for this request itself.", None);
+    let q = repo.queue();
+    assert_eq!(q[0]["delivered"]["via"], "stop", "{q:?}");
+    assert_eq!(q[0]["status"], "answered", "{q:?}\n{}", repo.log());
+    let t = repo.threads();
+    assert!(t.iter().any(|e| e["author"] == "agent" && e["queue_id"] == "e2e001"), "{t:?}");
+    assert_eq!(repo.read("src/lib.rs"), "pub fn placeholder() {}\n", "question must not change code");
+}
+
+/// 4. Mid-run delivery: with at least two separate edits, the item is
+/// delivered after the first one (via post-tool) and answered before the end.
+#[test]
+fn mid_run_delivery() {
+    e2e!();
+    let repo = lib_repo();
+    repo.add_queue_item("e2e002", "comment", "src/lib.rs", 1, "pub fn placeholder() {}",
+        "Please also add a doc comment `/// Does nothing.` above placeholder.");
+    claude(&repo,
+        "Make two separate Edit tool calls on src/lib.rs, one after the other: first append `pub fn add(a: i32, b: i32) -> i32 { a + b }` at the end, then append `pub fn sub(a: i32, b: i32) -> i32 { a - b }` at the end. Do not combine them into one call. Finish with one short sentence.",
+        None);
+    let q = repo.queue();
+    assert_eq!(q[0]["delivered"]["via"], "post-tool", "{q:?}");
+    assert_eq!(q[0]["status"], "answered", "{q:?}\n{}", repo.log());
+    let text = repo.read("src/lib.rs");
+    assert!(text.contains("/// Does nothing."), "agent should have followed the comment:\n{text}");
+    assert!(text.contains("fn add") && text.contains("fn sub"), "{text}");
+}

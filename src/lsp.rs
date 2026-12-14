@@ -4,12 +4,14 @@
 //! is small and this avoids coupling to a particular `lsp-types` release.
 
 use crate::blame::{self, AgentHunk, BlameLine, Owner, hunks};
+use crate::comments::{self, MarkerKind, QueueItem};
+use crate::pins::resolve_anchor;
 use crate::session;
 use crate::transcript;
 use crate::store::Store;
 use anyhow::Result;
 use crossbeam_channel::select;
-use lsp_server::{Connection, Message, Notification, Request, Response};
+use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
 const WATCH_EVERY: Duration = Duration::from_secs(1);
+const COMMANDS: [&str; 1] = ["botblame.ask"];
 const WATCHED_FILES: [&str; 4] = ["queue.jsonl", "threads.jsonl", "pins.json", "review.json"];
 
 struct Doc {
@@ -40,15 +43,22 @@ struct Server {
     dirty: HashSet<String>,
     marks: HashMap<PathBuf, Marks>,
     last_watch: Instant,
+    next_id: i32,
+    inlay_refresh: bool,
+    pending_edits: HashMap<RequestId, Rc<Store>>,
 }
 
 pub fn run() -> Result<()> {
     let (conn, io) = Connection::stdio();
-    let (id, _params) = conn.initialize_start()?;
+    let (id, params) = conn.initialize_start()?;
+    let inlay_refresh = params["capabilities"]["workspace"]["inlayHint"]["refreshSupport"] == true;
     let caps = json!({
         "capabilities": {
             "textDocumentSync": { "openClose": true, "change": 1, "save": { "includeText": true } },
             "hoverProvider": true,
+            "inlayHintProvider": true,
+            "codeActionProvider": true,
+            "executeCommandProvider": { "commands": COMMANDS },
         },
         "serverInfo": { "name": "botblame", "version": env!("CARGO_PKG_VERSION") }
     });
@@ -60,6 +70,9 @@ pub fn run() -> Result<()> {
         dirty: HashSet::new(),
         marks: HashMap::new(),
         last_watch: Instant::now(),
+        next_id: 0,
+        inlay_refresh,
+        pending_edits: HashMap::new(),
     };
     s.main_loop()?;
     drop(s);
@@ -81,7 +94,7 @@ impl Server {
                         self.on_request(req);
                     }
                     Ok(Message::Notification(n)) => self.on_notification(n),
-                    Ok(Message::Response(_)) => {}
+                    Ok(Message::Response(r)) => self.on_response(r),
                     Err(_) => return Ok(()),
                 },
                 recv(tick) -> _ => self.on_tick(),
@@ -102,6 +115,9 @@ impl Server {
     fn on_request(&mut self, req: Request) {
         let result = match req.method.as_str() {
             "textDocument/hover" => self.hover(&req.params),
+            "textDocument/inlayHint" => self.inlay_hints(&req.params),
+            "textDocument/codeAction" => self.code_actions(&req.params),
+            "workspace/executeCommand" => self.execute_command(&req.params),
             _ => {
                 self.send(Response::new_err(req.id, -32601, format!("method not found: {}", req.method)));
                 return;
@@ -113,13 +129,169 @@ impl Server {
     fn hover(&mut self, params: &Value) -> Value {
         let uri = params["textDocument"]["uri"].as_str().unwrap_or("");
         let line = params["position"]["line"].as_u64().unwrap_or(0) as u32 + 1;
-        let Some((store, _rel, lines)) = self.blame_doc(uri) else { return Value::Null };
-        let Some(bl) = lines.iter().find(|l| l.line == line) else { return Value::Null };
-        let Owner::Agent { session, turn, .. } = &bl.owner else { return Value::Null };
-        json!({
-            "contents": { "kind": "markdown", "value": hover_markdown(&store, session, *turn) },
-            "range": line_range(&self.docs[uri].text, line, line),
-        })
+        let Some((store, rel, lines)) = self.blame_doc(uri) else { return Value::Null };
+        let text = self.docs[uri].text.clone();
+        let thread = thread_markdown(&store, &rel, &text, line);
+        let agent = lines.iter().find(|l| l.line == line).and_then(|bl| match &bl.owner {
+            Owner::Agent { session, turn, .. } => Some(hover_markdown(&store, session, *turn)),
+            _ => None,
+        });
+        let md = match (agent, thread) {
+            (None, None) => return Value::Null,
+            (Some(a), None) => a,
+            (None, Some(t)) => t,
+            (Some(a), Some(t)) => format!("{a}\n\n---\n{t}"),
+        };
+        json!({ "contents": { "kind": "markdown", "value": md }, "range": line_range(&text, line, line) })
+    }
+
+    fn inlay_hints(&mut self, params: &Value) -> Value {
+        let uri = params["textDocument"]["uri"].as_str().unwrap_or("");
+        let Some((store, rel, lines)) = self.blame_doc(uri) else { return json!([]) };
+        let text = self.docs[uri].text.clone();
+        let mut out = Vec::new();
+        for h in hunks(&lines) {
+            out.push(hint(&text, h.start, &format!("◆ turn {}", h.turn)));
+        }
+        let src: Vec<&str> = text.split('\n').collect();
+        for q in comments::read_queue(&store).iter().filter(|q| q.path == rel && q.kind != "revert") {
+            if let Some(l) = resolve_anchor(&src, std::slice::from_ref(&q.anchor), q.line) {
+                let label = match q.status.as_str() {
+                    "pending" => "⏳ queued",
+                    "delivered" => "→ sent",
+                    _ => "✓ answered",
+                };
+                out.push(hint(&text, l, label));
+            }
+        }
+        json!(out)
+    }
+
+    fn code_actions(&mut self, params: &Value) -> Value {
+        let uri = params["textDocument"]["uri"].as_str().unwrap_or("").to_string();
+        let r = &params["range"];
+        let a = r["start"]["line"].as_u64().unwrap_or(0) as u32 + 1;
+        let mut b = r["end"]["line"].as_u64().unwrap_or(0) as u32 + 1;
+        if b > a && r["end"]["character"].as_u64() == Some(0) {
+            b -= 1; // selection ends at the start of the next line
+        }
+        let Some((_, _, lines)) = self.blame_doc(&uri) else { return json!([]) };
+        let agent: Vec<u32> = lines.iter().filter(|l| (a..=b).contains(&l.line) && l.owner.is_agent()).map(|l| l.line).collect();
+        let mut out = Vec::new();
+        if let (Some(&first), Some(&last)) = (agent.first(), agent.last()) {
+            out.push(action("Ask agent why", "botblame.ask", json!({ "uri": uri, "start": first, "end": last })));
+        }
+        json!(out)
+    }
+
+    fn execute_command(&mut self, params: &Value) -> Value {
+        let arg = &params["arguments"][0];
+        let uri = arg["uri"].as_str().unwrap_or("").to_string();
+        let (start, end) = (arg["start"].as_u64().unwrap_or(1) as u32, arg["end"].as_u64().unwrap_or(1) as u32);
+        let Some((store, rel, _)) = self.blame_doc(&uri) else { return Value::Null };
+        let text = self.docs[&uri].text.clone();
+        match params["command"].as_str() {
+            Some("botblame.ask") => {
+                let lines: Vec<&str> = text.split('\n').collect();
+                let anchor = lines.get(start as usize - 1).copied().unwrap_or("").trim_end_matches('\r');
+                let item = QueueItem::new(
+                    "ask", &rel, start, anchor,
+                    &format!("Why did you write {rel}:{start}-{end}?"),
+                    context_lines(&lines, start as usize - 1, &[]),
+                );
+                if let Err(e) = comments::enqueue(&store, item) {
+                    store.log(&format!("ask: {e:#}"));
+                }
+                self.refresh_hints();
+            }
+            other => {
+                store.log(&format!("unknown command {other:?}"));
+            }
+        }
+        Value::Null
+    }
+
+    fn on_response(&mut self, r: Response) {
+        let Some(store) = self.pending_edits.remove(&r.id) else { return };
+        let applied = matches!(&r.response_result, Ok(v) if v["applied"] == true);
+        if !applied {
+            store.log("client rejected workspace/applyEdit; the @agent comment stays in the buffer");
+        }
+    }
+
+    fn refresh_hints(&mut self) {
+        if self.inlay_refresh {
+            self.next_id += 1;
+            self.send(Request { id: self.next_id.into(), method: "workspace/inlayHint/refresh".into(), params: Value::Null });
+        }
+    }
+
+    /// Queue `@agent` comments found in the saved text and ask the client to
+    /// delete them from the buffer.
+    fn capture(&mut self, uri: &str) {
+        let Some((store, rel, _)) = self.blame_doc(uri) else { return };
+        let text = self.docs[uri].text.clone();
+        let markers = comments::find_markers(&text);
+        let markers: Vec<_> = markers.into_iter().filter(|m| m.kind == MarkerKind::Comment).collect();
+        if markers.is_empty() {
+            return;
+        }
+        let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+        // Context never includes the removed markers nor the empty "line" after a final newline.
+        let n_real = if text.ends_with('\n') { lines.len() - 1 } else { lines.len() };
+        let removed_whole: Vec<usize> = markers.iter().filter(|m| m.whole_line).map(|m| m.line).collect();
+        let mut edits = Vec::new();
+        for m in &markers {
+            // Anchor: the next non-comment, non-blank line (else the previous code line).
+            let anchor_idx = if m.whole_line {
+                (m.line + 1..lines.len())
+                    .find(|&i| !lines[i].trim().is_empty() && !comments::is_comment_line(lines[i]))
+                    .or_else(|| (0..m.line).rev().find(|&i| !lines[i].trim().is_empty() && !comments::is_comment_line(lines[i])))
+            } else {
+                Some(m.line)
+            };
+            let (anchor, line, context) = match anchor_idx {
+                Some(i) => {
+                    let shift = removed_whole.iter().filter(|&&r| r < i).count();
+                    let anchor_text = if m.whole_line || i != m.line {
+                        lines[i].to_string()
+                    } else {
+                        lines[i][..m.remove_from].to_string()
+                    };
+                    (anchor_text, (i + 1 - shift) as u32, context_lines(&lines[..n_real], i, &removed_whole))
+                }
+                None => (String::new(), 1, vec![]),
+            };
+            let item = QueueItem::new("comment", &rel, line, &anchor, &m.text, context);
+            if let Err(e) = comments::enqueue(&store, item) {
+                store.log(&format!("capture: {e:#}"));
+                continue; // keep the comment in the buffer
+            }
+            let len16 = |s: &str| s.encode_utf16().count();
+            edits.push(if m.whole_line {
+                if m.line + 1 < lines.len() {
+                    json!({ "range": { "start": { "line": m.line, "character": 0 }, "end": { "line": m.line + 1, "character": 0 } }, "newText": "" })
+                } else {
+                    json!({ "range": { "start": { "line": m.line, "character": 0 }, "end": { "line": m.line, "character": len16(lines[m.line]) } }, "newText": "" })
+                }
+            } else {
+                json!({ "range": {
+                    "start": { "line": m.line, "character": len16(&lines[m.line][..m.remove_from]) },
+                    "end": { "line": m.line, "character": len16(lines[m.line]) } }, "newText": "" })
+            });
+        }
+        if !edits.is_empty() {
+            self.next_id += 1;
+            let id: RequestId = self.next_id.into();
+            self.pending_edits.insert(id.clone(), store);
+            self.send(Request {
+                id,
+                method: "workspace/applyEdit".into(),
+                params: json!({ "label": "botblame: capture @agent comments",
+                                "edit": { "changes": { uri: edits } } }),
+            });
+        }
+        self.refresh_hints();
     }
 
     // ---- notifications ------------------------------------------------
@@ -153,6 +325,7 @@ impl Server {
                 }
                 self.dirty.remove(&uri);
                 self.publish(&uri);
+                self.capture(&uri);
             }
             "textDocument/didClose" => {
                 self.docs.remove(&uri);
@@ -187,13 +360,7 @@ impl Server {
         let roots: Vec<Rc<Store>> = self.stores.values().flatten().cloned().collect();
         let mut changed_roots = Vec::new();
         for st in roots {
-            let now = Marks {
-                tip: st.tip(),
-                mtimes: WATCHED_FILES
-                    .iter()
-                    .map(|f| std::fs::metadata(st.dir.join(f)).and_then(|m| m.modified()).ok())
-                    .collect(),
-            };
+            let now = marks_of(&st);
             if self.marks.get(&st.root).is_some_and(|old| *old != now) {
                 changed_roots.push(st.root.clone());
             }
@@ -213,6 +380,7 @@ impl Server {
         for u in uris {
             self.publish(&u);
         }
+        self.refresh_hints();
     }
 
     // ---- helpers ------------------------------------------------------
@@ -224,7 +392,7 @@ impl Server {
         }
         let s = Store::discover(&dir).ok().map(Rc::new);
         if let Some(s) = &s {
-            self.marks.entry(s.root.clone()).or_default();
+            self.marks.entry(s.root.clone()).or_insert_with(|| marks_of(s));
         }
         self.stores.insert(dir, s.clone());
         s
@@ -253,6 +421,61 @@ impl Server {
             json!({ "uri": uri, "version": version, "diagnostics": diags }),
         );
     }
+}
+
+fn marks_of(st: &Store) -> Marks {
+    Marks {
+        tip: st.tip(),
+        mtimes: WATCHED_FILES
+            .iter()
+            .map(|f| std::fs::metadata(st.dir.join(f)).and_then(|m| m.modified()).ok())
+            .collect(),
+    }
+}
+
+fn hint(text: &str, line: u32, label: &str) -> Value {
+    let end = line_range(text, line, line)["end"].clone();
+    json!({ "position": end, "label": label, "paddingLeft": true })
+}
+
+fn action(title: &str, command: &str, arg: Value) -> Value {
+    json!({ "title": title, "kind": "quickfix",
+            "command": { "title": title, "command": command, "arguments": [arg] } })
+}
+
+/// Three lines of context each way around line index `i`.
+/// Lines listed in `skip` (about-to-be-removed comments) are left out.
+fn context_lines(lines: &[&str], i: usize, skip: &[usize]) -> Vec<String> {
+    let kept: Vec<usize> = (0..lines.len()).filter(|k| !skip.contains(k)).collect();
+    let Some(pos) = kept.iter().position(|&k| k == i) else { return vec![] };
+    let lo = pos.saturating_sub(3);
+    let hi = (pos + 4).min(kept.len());
+    kept[lo..hi].iter().map(|&k| lines[k].to_string()).collect()
+}
+
+/// Thread of the queue item anchored at `line`, as markdown.
+fn thread_markdown(store: &Store, rel: &str, text: &str, line: u32) -> Option<String> {
+    let src: Vec<&str> = text.split('\n').collect();
+    let items: Vec<QueueItem> = comments::read_queue(store)
+        .into_iter()
+        .filter(|q| q.path == rel && q.kind != "revert")
+        .filter(|q| resolve_anchor(&src, std::slice::from_ref(&q.anchor), q.line) == Some(line))
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    let threads = comments::read_threads(store);
+    let mut md = String::from("**Thread**");
+    for it in &items {
+        for t in threads.iter().filter(|t| t.queue_id == it.id) {
+            let who = if t.author == "human" { "you" } else { "agent" };
+            md.push_str(&format!("\n{who}: {}", t.text));
+        }
+        if it.status != "answered" {
+            md.push_str(if it.status == "pending" { "\n_(queued, waiting for the agent)_" } else { "\n_(sent to the agent)_" });
+        }
+    }
+    Some(md)
 }
 
 fn diagnostic(text: &str, h: &AgentHunk) -> Value {

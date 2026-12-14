@@ -180,3 +180,40 @@ impl Invariants {
         }
     }
 }
+
+impl Repo {
+    pub fn queue(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.root.join(".git/botblame/queue.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    pub fn threads(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.root.join(".git/botblame/threads.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    pub fn stop(&self, session: &str, active: bool) -> String {
+        self.hook("stop", json!({ "session_id": session, "cwd": self.root,
+            "hook_event_name": "Stop", "stop_hook_active": active }))
+    }
+}
+
+impl Repo {
+    /// Append a pending queue item, as the language server would.
+    pub fn add_queue_item(&self, id: &str, kind: &str, path: &str, line: u32, anchor: &str, text: &str) {
+        use std::io::Write;
+        std::fs::create_dir_all(self.root.join(".git/botblame")).unwrap();
+        let item = json!({ "id": id, "kind": kind, "path": path, "line": line, "anchor": anchor,
+            "text": text, "context": [], "status": "pending",
+            "created": "2026-12-14T22:00:00Z", "delivered": null });
+        let mut f = std::fs::OpenOptions::new().create(true).append(true)
+            .open(self.root.join(".git/botblame/queue.jsonl")).unwrap();
+        writeln!(f, "{item}").unwrap();
+    }
+}

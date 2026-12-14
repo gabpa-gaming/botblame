@@ -89,6 +89,12 @@ pub fn init(store: &Store, yes: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn reply(store: &Store, id: &str, text: &str) -> Result<()> {
+    crate::comments::reply(store, id, text)?;
+    println!("replied to {id}");
+    Ok(())
+}
+
 pub fn clean(store: &Store, yes: bool) -> Result<()> {
     if !yes && !confirm("Delete refs/botblame/* and .git/botblame/?") {
         bail!("aborted");

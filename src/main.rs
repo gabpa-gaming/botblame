@@ -1,8 +1,10 @@
 mod blame;
 mod cli;
+mod comments;
 mod git;
 mod hook;
 mod lsp;
+mod pins;
 mod session;
 mod store;
 mod transcript;
@@ -34,6 +36,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Answer a feedback item (used by the agent)
+    Reply { id: String, text: String },
     /// Run the language server on stdio
     Lsp,
     /// Delete refs/botblame/* and .git/botblame/
@@ -70,6 +74,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Hook { .. } => unreachable!(),
         Cmd::Blame { path } => cli::blame_cmd(&cli::open_store()?, &path),
         Cmd::Status { json } => cli::status(&cli::open_store()?, json),
+        Cmd::Reply { id, text } => cli::reply(&cli::open_store()?, &id, &text),
         Cmd::Lsp => lsp::run(),
         Cmd::Clean { yes } => cli::clean(&cli::open_store()?, yes),
     }
