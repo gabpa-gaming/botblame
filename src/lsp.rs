@@ -3,7 +3,7 @@
 //! Messages are handled as plain JSON values; the protocol surface used here
 //! is small and this avoids coupling to a particular `lsp-types` release.
 
-use crate::blame::{self, AgentHunk, BlameLine, Owner, hunks_where};
+use crate::blame::{self, AgentHunk, BlameLine, Owner, UNKNOWN_PROMPT, hunks_where, shown_turn};
 use crate::comments::{self, MarkerKind, QueueItem};
 use crate::pins::{self, Pin, resolve_anchor};
 use crate::review;
@@ -175,7 +175,7 @@ impl Server {
         let text = self.docs[uri].text.clone();
         let mut out = Vec::new();
         for h in self.visible_hunks(&store, &rel, &lines) {
-            out.push(hint(&text, h.start, &format!("◆ turn {}", h.turn)));
+            out.push(hint(&text, h.start, &format!("◆ turn {}", shown_turn(h.turn))));
         }
         let src: Vec<&str> = text.split('\n').collect();
         for q in comments::read_queue(&store).iter().filter(|q| q.path == rel && q.kind != "revert") {
@@ -599,7 +599,7 @@ fn diagnostic(text: &str, h: &AgentHunk) -> Value {
         "range": line_range(text, h.start, h.end),
         "severity": 4,
         "source": "botblame",
-        "message": format!("agent · turn {}", h.turn),
+        "message": format!("agent · turn {}", shown_turn(h.turn)),
     })
 }
 
@@ -618,7 +618,10 @@ fn line_range(text: &str, a: u32, b: u32) -> Value {
 
 fn hover_markdown(store: &Store, session_id: &str, turn: u32, accepted: bool) -> String {
     let short: String = session_id.chars().take(6).collect();
-    let mut md = format!("**◆ agent · turn {turn}** · session {short}");
+    let mut md = format!("**◆ agent · turn {}** · session {short}", shown_turn(turn));
+    if turn == 0 {
+        md.push_str(&format!(" · {UNKNOWN_PROMPT}"));
+    }
     if accepted {
         md.push_str(" · accepted");
     }

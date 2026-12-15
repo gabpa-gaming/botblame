@@ -44,19 +44,37 @@ pub struct Style {
     pub block: bool,
 }
 
-const HASH: Style = Style { line: &["#"], trailing: &["#"], block: false };
-const DASH: Style = Style { line: &["--"], trailing: &["--"], block: false };
-const SEMI: Style = Style { line: &[";"], trailing: &[], block: false };
+const HASH: Style = Style {
+    line: &["#"],
+    trailing: &["#"],
+    block: false,
+};
+const DASH: Style = Style {
+    line: &["--"],
+    trailing: &["--"],
+    block: false,
+};
+const SEMI: Style = Style {
+    line: &[";"],
+    trailing: &[],
+    block: false,
+};
 /// C-family, Rust, Go, JS/TS, and the default for unknown or plain-text files.
-const SLASH: Style = Style { line: &["//"], trailing: &["//"], block: true };
+const SLASH: Style = Style {
+    line: &["//"],
+    trailing: &["//"],
+    block: true,
+};
 
 pub fn style_for(language_id: &str) -> Style {
     match language_id {
-        "python" | "shellscript" | "sh" | "bash" | "zsh" | "fish" | "ruby" | "perl" | "yaml" | "toml"
-        | "makefile" | "dockerfile" | "nix" | "r" | "powershell" | "elixir" | "coffeescript" | "conf"
-        | "properties" | "gitignore" | "just" => HASH,
+        "python" | "shellscript" | "sh" | "bash" | "zsh" | "fish" | "ruby" | "perl" | "yaml"
+        | "toml" | "makefile" | "dockerfile" | "nix" | "r" | "powershell" | "elixir"
+        | "coffeescript" | "conf" | "properties" | "gitignore" | "just" => HASH,
         "lua" | "sql" | "haskell" | "elm" | "ada" | "vhdl" => DASH,
-        "lisp" | "clojure" | "scheme" | "emacs-lisp" | "commonlisp" | "asm" | "nasm" | "ini" => SEMI,
+        "lisp" | "clojure" | "scheme" | "emacs-lisp" | "commonlisp" | "asm" | "nasm" | "ini" => {
+            SEMI
+        }
         _ => SLASH,
     }
 }
@@ -107,7 +125,8 @@ fn comment_start(line: &str, st: Style) -> Option<(usize, bool)> {
                     if closes {
                         quote = Some(c);
                     }
-                } else if st.trailing.iter().any(|p| line[i..].starts_with(p))
+                } else if st.trailing.iter().any(|p| line[i..].starts_with(p)) // @agent why? What
+                // does that mean???
                     || (st.block && line[i..].starts_with("/*"))
                 {
                     return Some((i, false));
@@ -134,7 +153,9 @@ fn raw_string_end(b: &[u8], i: usize) -> Option<usize> {
         return None;
     }
     let body = i + 2 + hashes;
-    let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
+    let close: Vec<u8> = std::iter::once(b'"')
+        .chain(std::iter::repeat_n(b'#', hashes))
+        .collect();
     Some(
         b[body..]
             .windows(close.len())
@@ -168,11 +189,19 @@ pub fn find_markers(text: &str, language_id: &str) -> Vec<Marker> {
     let mut out = Vec::new();
     for (idx, raw) in text.split('\n').enumerate() {
         let line = raw.trim_end_matches('\r');
-        let Some((start, whole)) = comment_start(line, st) else { continue };
+        let Some((start, whole)) = comment_start(line, st) else {
+            continue;
+        };
         let body = comment_body(line, start, st);
-        let Some(pos) = body.find("@agent") else { continue };
+        let Some(pos) = body.find("@agent") else {
+            continue;
+        };
         let after = &body[pos + "@agent".len()..];
-        if after.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        if after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
             continue; // `@agents`, `@agent_x`
         }
         let after = after.trim();
@@ -182,8 +211,18 @@ pub fn find_markers(text: &str, language_id: &str) -> Vec<Marker> {
             }
             _ => (MarkerKind::Comment, after.to_string()),
         };
-        let remove_from = if whole { 0 } else { line[..start].trim_end().len() };
-        out.push(Marker { line: idx, whole_line: whole, remove_from, kind, text });
+        let remove_from = if whole {
+            0
+        } else {
+            line[..start].trim_end().len()
+        };
+        out.push(Marker {
+            line: idx,
+            whole_line: whole,
+            remove_from,
+            kind,
+            text,
+        });
     }
     out
 }
@@ -215,7 +254,14 @@ pub struct QueueItem {
 }
 
 impl QueueItem {
-    pub fn new(kind: &str, path: &str, line: u32, anchor: &str, text: &str, context: Vec<String>) -> Self {
+    pub fn new(
+        kind: &str,
+        path: &str,
+        line: u32,
+        anchor: &str,
+        text: &str,
+        context: Vec<String>,
+    ) -> Self {
         QueueItem {
             id: util::short_id(),
             kind: kind.into(),
@@ -246,26 +292,41 @@ pub struct ThreadEntry {
 
 fn read_jsonl<T: for<'a> Deserialize<'a>>(path: &std::path::Path) -> Vec<T> {
     fs::read_to_string(path)
-        .map(|s| s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+        .map(|s| {
+            s.lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 fn append_jsonl<T: Serialize>(path: &std::path::Path, v: &T) -> Result<()> {
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     f.write_all((serde_json::to_string(v)? + "\n").as_bytes())?;
     Ok(())
 }
 
+fn queue_path(store: &Store) -> std::path::PathBuf {
+    store.dir.join("queue.jsonl")
+}
+
+fn threads_path(store: &Store) -> std::path::PathBuf {
+    store.dir.join("threads.jsonl")
+}
+
 pub fn read_queue(store: &Store) -> Vec<QueueItem> {
-    read_jsonl(&store.dir.join("queue.jsonl"))
+    read_jsonl(&queue_path(store))
 }
 
 pub fn read_threads(store: &Store) -> Vec<ThreadEntry> {
-    read_jsonl(&store.dir.join("threads.jsonl"))
+    read_jsonl(&threads_path(store))
 }
 
 fn write_queue_locked(store: &Store, items: &[QueueItem]) -> Result<()> {
-    let path = store.dir.join("queue.jsonl");
+    let path = queue_path(store);
     let tmp = store.dir.join(format!(".queue.tmp{}", std::process::id()));
     let body: String = items
         .iter()
@@ -295,27 +356,39 @@ pub fn enqueue(store: &Store, item: QueueItem) -> Result<bool> {
     store.with_lock(|| {
         fs::create_dir_all(&store.dir)?;
         let dup = read_queue(store).iter().any(|q| {
-            q.status != "answered" && q.kind == item.kind && q.path == item.path
-                && q.text == item.text && q.anchor == item.anchor
+            q.status != "answered"
+                && q.kind == item.kind
+                && q.path == item.path
+                && q.text == item.text
+                && q.anchor == item.anchor
         });
         if dup {
             return Ok(false);
         }
-        append_jsonl(&store.dir.join("queue.jsonl"), &item)?;
+        append_jsonl(&queue_path(store), &item)?;
         if item.kind != "revert" {
-            append_jsonl(&store.dir.join("threads.jsonl"), &thread_entry(&item, "human", &item.text))?;
+            append_jsonl(&threads_path(store), &thread_entry(&item, "human", &item.text))?;
         }
         Ok(true)
     })
 }
 
 /// Mark all pending items delivered and return them. Caller holds the lock.
-pub fn deliver_pending_locked(store: &Store, session: &str, turn: u32, via: &str) -> Result<Vec<QueueItem>> {
+pub fn deliver_pending_locked(
+    store: &Store,
+    session: &str,
+    turn: u32,
+    via: &str,
+) -> Result<Vec<QueueItem>> {
     let mut items = read_queue(store);
     let mut out = Vec::new();
     for it in items.iter_mut().filter(|i| i.status == "pending") {
         it.status = "delivered".into();
-        it.delivered = Some(Delivered { session: session.into(), turn, via: via.into() });
+        it.delivered = Some(Delivered {
+            session: session.into(),
+            turn,
+            via: via.into(),
+        });
         out.push(it.clone());
     }
     if !out.is_empty() {
@@ -334,7 +407,7 @@ pub fn reply(store: &Store, id: &str, text: &str) -> Result<()> {
         it.status = "answered".into();
         let entry = thread_entry(it, "agent", text);
         write_queue_locked(store, &items)?;
-        append_jsonl(&store.dir.join("threads.jsonl"), &entry)
+        append_jsonl(&threads_path(store), &entry)
     })
 }
 
@@ -348,7 +421,10 @@ pub fn format_delivery(items: &[QueueItem]) -> String {
         s.push('\n');
         match it.kind.as_str() {
             "revert" => s.push_str(&format!("[{}] {}\n", it.id, it.text)),
-            "ask" => s.push_str(&format!("[{}] question about {}:{}\n  \"{}\"\n", it.id, it.path, it.line, it.text)),
+            "ask" => s.push_str(&format!(
+                "[{}] question about {}:{}\n  \"{}\"\n",
+                it.id, it.path, it.line, it.text
+            )),
             _ => {
                 s.push_str(&format!("[{}] comment on {}:{}\n", it.id, it.path, it.line));
                 if !it.anchor.trim().is_empty() {
@@ -382,7 +458,10 @@ mod tests {
     }
 
     fn none(lang: &str, text: &str) {
-        assert!(find_markers(text, lang).is_empty(), "{lang}: {text:?} must not be a marker");
+        assert!(
+            find_markers(text, lang).is_empty(),
+            "{lang}: {text:?} must not be a marker"
+        );
     }
 
     #[test]
@@ -413,11 +492,25 @@ mod tests {
     #[test]
     fn code_that_looks_like_a_comment_is_never_a_marker() {
         // The comment-prefix characters of another language must not cut code.
-        none("rust", r##"assert!(find_markers(r#"let s = "// @agent nope";"#).is_empty());"##);
+        none(
+            "rust",
+            r##"assert!(find_markers(r#"let s = "// @agent nope";"#).is_empty());"##,
+        );
         none("rust", r##"let a = r"// @agent in a plain raw string";"##);
-        assert_eq!(one(r##"let a = r#"x"#; // @agent real after raw"##).text, "real after raw");
-        none("rust", r###"let b = br#"# @agent "# "#;"###.replace("# @agent", "// @agent").as_str());
-        assert_eq!(one_in("c", "#define MAX 10 // @agent why 10?").remove_from, "#define MAX 10".len());
+        assert_eq!(
+            one(r##"let a = r#"x"#; // @agent real after raw"##).text,
+            "real after raw"
+        );
+        none(
+            "rust",
+            r###"let b = br#"# @agent "# "#;"###
+                .replace("# @agent", "// @agent")
+                .as_str(),
+        );
+        assert_eq!(
+            one_in("c", "#define MAX 10 // @agent why 10?").remove_from,
+            "#define MAX 10".len()
+        );
         // Python floor division is not a comment; the real `#` comment is.
         let m = one_in("python", "x = a // b  # @agent why");
         assert_eq!(m.remove_from, "x = a // b".len());
@@ -433,10 +526,16 @@ mod tests {
         assert!(!m.whole_line);
         assert_eq!(m.remove_from, "let x = 1;".len());
         assert_eq!(m.text, "why 1?");
-        assert_eq!(one_in("python", "x = 2  # @agent q").remove_from, "x = 2".len());
+        assert_eq!(
+            one_in("python", "x = 2  # @agent q").remove_from,
+            "x = 2".len()
+        );
         assert_eq!(one("call(); /* @agent q */").remove_from, "call();".len());
         // `;` is only a comment at the start of a line: it terminates statements elsewhere.
-        none("lisp", "(f x) ; @agent trailing semicolons are not captured");
+        none(
+            "lisp",
+            "(f x) ; @agent trailing semicolons are not captured",
+        );
     }
 
     #[test]
@@ -447,7 +546,10 @@ mod tests {
         // a string followed by a real comment
         assert_eq!(one(r#"let s = "x"; // @agent real"#).text, "real");
         // lifetime apostrophe does not swallow the comment
-        assert_eq!(one("fn f<'a>(x: &'a str) {} // @agent lifetimes").text, "lifetimes");
+        assert_eq!(
+            one("fn f<'a>(x: &'a str) {} // @agent lifetimes").text,
+            "lifetimes"
+        );
     }
 
     #[test]
@@ -470,14 +572,33 @@ mod tests {
     #[test]
     fn crlf_and_line_numbers() {
         let ms = find_markers("a\r\n// @agent one\r\nb\n// @agent two", "rust");
-        assert_eq!(ms.iter().map(|m| (m.line, m.text.as_str())).collect::<Vec<_>>(), [(1, "one"), (3, "two")]);
+        assert_eq!(
+            ms.iter()
+                .map(|m| (m.line, m.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "one"), (3, "two")]
+        );
     }
 
     #[test]
     fn delivery_format() {
-        let mut c = QueueItem::new("comment", "src/config.rs", 41, "    let text = fs::read_to_string(path).unwrap();", "why unwrap?? return Result instead", vec![]);
+        let mut c = QueueItem::new(
+            "comment",
+            "src/config.rs",
+            41,
+            "    let text = fs::read_to_string(path).unwrap();",
+            "why unwrap?? return Result instead",
+            vec![],
+        );
         c.id = "c7f3a1".into();
-        let mut r = QueueItem::new("revert", "src/main.rs", 10, "", "the user REVERTED your change at src/main.rs:10-14 (turn 2). Don't reapply it unless they ask.", vec![]);
+        let mut r = QueueItem::new(
+            "revert",
+            "src/main.rs",
+            10,
+            "",
+            "the user REVERTED your change at src/main.rs:10-14 (turn 2). Don't reapply it unless they ask.",
+            vec![],
+        );
         r.id = "a91b02".into();
         let msg = format_delivery(&[c, r]);
         assert!(msg.starts_with("The user left feedback in their editor while you were working."));

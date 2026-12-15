@@ -48,9 +48,9 @@ impl Source {
 pub struct Store {
     /// Worktree root (canonical).
     pub root: PathBuf,
-    /// `.git` directory of this worktree.
+    /// Git directory of this worktree (holds its own `index`).
     pub git_dir: PathBuf,
-    /// `<git_dir>/botblame`.
+    /// `<common git dir>/botblame`: shared by all linked worktrees.
     pub dir: PathBuf,
     pub git: Git,
 }
@@ -58,13 +58,21 @@ pub struct Store {
 impl Store {
     pub fn discover(start: &Path) -> Result<Store> {
         let g = Git::new(start);
-        let out = g.out(&["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
+        let out = g.out(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+        ])?;
         let mut lines = out.lines();
         let root = PathBuf::from(lines.next().context("no toplevel")?);
         let git_dir = PathBuf::from(lines.next().context("no git dir")?);
+        let common_dir = PathBuf::from(lines.next().context("no common git dir")?);
         let root = root.canonicalize().unwrap_or(root);
         Ok(Store {
-            dir: git_dir.join("botblame"),
+            // Shared by every linked worktree, like `refs/botblame/live`.
+            dir: common_dir.join("botblame"),
             git: Git::new(&root),
             root,
             git_dir,
@@ -217,9 +225,13 @@ impl Store {
 
         if !self.chain_touches(rel) {
             let head = self.git.try_out(&["rev-parse", "--verify", "-q", "HEAD^{commit}"]);
-            if let Some(h) = head.map(|h| self.tree_entry(&h, rel)).transpose()?.flatten() {
+            let entry = head.as_deref().map(|h| self.tree_entry(h, rel)).transpose()?.flatten();
+            if let (Some(h), Some(head)) = (entry, head) {
                 if Some(&h) != current.as_ref() {
-                    let c = self.commit_entry(&tip, &parent, rel, &Some(h.clone()), &Source::Baseline.message())?;
+                    // The body records which commit the baseline was cut from,
+                    // so blame can look through it to the real history.
+                    let msg = format!("{}\n\nhead={head}", Source::Baseline.message());
+                    let c = self.commit_entry(&tip, &parent, rel, &Some(h.clone()), &msg)?;
                     tip = Some(c.clone());
                     parent = Some(c.clone());
                     if new_entry.as_ref() == Some(&h) {

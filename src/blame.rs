@@ -143,13 +143,57 @@ pub fn blame_buffer(
     args.extend(["--contents", "-", rev.as_str(), "--", path]);
     let out = store.git.run(&args, Some(contents), &[])?;
     let (raw, summaries) = parse_porcelain(&String::from_utf8_lossy(&out));
+    let mut history: HashMap<String, Option<Vec<String>>> = HashMap::new();
     Ok(raw
         .into_iter()
         .map(|r| {
             let summary = summaries.get(&r.sha).map(String::as_str).unwrap_or("");
-            BlameLine { line: r.final_line, owner: classify(&r.sha, summary, r.orig_line) }
+            let mut owner = classify(&r.sha, summary, r.orig_line);
+            if summary == BASELINE_SUMMARY {
+                let real = history
+                    .entry(r.sha.clone())
+                    .or_insert_with(|| baseline_history(store, &r.sha, path))
+                    .as_ref()
+                    .and_then(|h| h.get(r.orig_line as usize - 1))
+                    .filter(|c| !c.is_empty());
+                if let Some(real) = real {
+                    owner = Owner::Preexisting { commit: real.clone() };
+                }
+            }
+            BlameLine { line: r.final_line, owner }
         })
         .collect())
+}
+
+const BASELINE_SUMMARY: &str = "botblame baseline";
+
+/// The real history behind a `botblame baseline` commit: for each line of
+/// `path` in the baseline (index = line - 1), the commit in `HEAD`'s history
+/// that last changed it. The baseline holds `HEAD`'s version of the file at
+/// the time, so line numbers carry over unchanged.
+fn baseline_history(store: &Store, baseline: &str, path: &str) -> Option<Vec<String>> {
+    let body = store.git.try_out(&["show", "-s", "--format=%b", baseline])?;
+    let head = match body.lines().find_map(|l| l.strip_prefix("head=")) {
+        Some(h) => h.to_string(),
+        None => legacy_baseline_head(store, baseline, path)?,
+    };
+    let out = store.git.run(&["blame", "--porcelain", &head, "--", path], None, &[]).ok()?;
+    let (raw, _) = parse_porcelain(&String::from_utf8_lossy(&out));
+    let mut by_line = vec![String::new(); raw.iter().map(|r| r.final_line as usize).max()?];
+    for r in raw {
+        by_line[r.final_line as usize - 1] = r.sha;
+    }
+    Some(by_line)
+}
+
+/// Baselines made before commits recorded their `head=`: the newest commit
+/// (within the last 200 touching `path`) whose version equals the baseline's.
+fn legacy_baseline_head(store: &Store, baseline: &str, path: &str) -> Option<String> {
+    let blob = store.git.try_out(&["rev-parse", &format!("{baseline}:{path}")])?;
+    let revs = store.git.try_out(&["rev-list", "-n", "200", "HEAD", "--", path])?;
+    revs.lines()
+        .find(|c| store.git.try_out(&["rev-parse", &format!("{c}:{path}")]).as_deref() == Some(&blob))
+        .map(str::to_string)
 }
 
 /// Group contiguous lines of the same agent commit.
@@ -200,12 +244,21 @@ pub fn blame_cached(store: &Store, path: &str, contents: &[u8]) -> Result<Arc<Ve
     Ok(v)
 }
 
+/// Edits recorded before any prompt was seen (hooks installed mid-session)
+/// carry turn 0; people see them as turn 1.
+pub fn shown_turn(turn: u32) -> u32 {
+    turn.max(1)
+}
+
+/// What to say about the prompt of a turn-0 edit.
+pub const UNKNOWN_PROMPT: &str = "prompt unknown (hooks installed mid-session)";
+
 /// Short label for the CLI owner column.
 pub fn owner_label(o: &Owner) -> String {
     match o {
         Owner::Uncommitted => "uncommitted".into(),
         Owner::Human => "human".into(),
-        Owner::Agent { turn, .. } => format!("agent t{turn}"),
+        Owner::Agent { turn, .. } => format!("agent t{}", shown_turn(*turn)),
         Owner::Preexisting { commit } => format!("old {}", &commit[..7.min(commit.len())]),
     }
 }

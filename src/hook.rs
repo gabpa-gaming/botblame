@@ -127,11 +127,62 @@ fn paused_reason(store: &Store, input: &HookInput) -> Option<String> {
     let st = store.load_state().ok().flatten()?;
     let paused = st.paused?;
     let tool = input.tool_name.as_deref().unwrap_or("");
-    let is_botblame = tool == "Bash"
-        && input.tool_input.as_ref().and_then(|t| t["command"].as_str()).is_some_and(|c| c.trim_start().starts_with("botblame "));
-    (!is_botblame).then(|| {
+    let allowed = tool == "Bash"
+        && input.tool_input.as_ref().and_then(|t| t["command"].as_str()).is_some_and(allowed_while_paused);
+    (!allowed).then(|| {
         format!("Edits are paused by the user: {}. Don't retry; tell the user you're waiting.", paused.reason)
     })
+}
+
+/// Subcommands that only read state or answer the user (never `resume`,
+/// `pin`, `clean`, ... which would undo or sidestep the pause).
+const PAUSE_SAFE: [&str; 5] = ["reply", "who", "why", "status", "since-last-turn"];
+
+/// While paused, a Bash command may only be one plain `botblame <safe
+/// subcommand> args…`. Anything the shell could interpret as more than that is
+/// refused: `; & | < > ( )`, backslashes, `$` and backticks (so no `$(…)`,
+/// `${…}` or `$VAR`), and newlines. Single-quoted text is literal; in
+/// double quotes only `$`, backticks and newlines stay forbidden, so a reply
+/// like `"use Result<T>; done"` still works.
+fn allowed_while_paused(cmd: &str) -> bool {
+    let mut chars = cmd.trim().chars().peekable();
+    let mut quote: Option<char> = None;
+    let mut plain = String::new(); // the command with quoted parts removed
+    while let Some(c) = chars.next() {
+        if c == '\n' || c == '\r' || c == '\0' {
+            return false;
+        }
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                    plain.push('_');
+                }
+            }
+            Some(_) => match c {
+                '"' => {
+                    quote = None;
+                    plain.push('_');
+                }
+                '$' | '`' => return false,
+                '\\' => match chars.next() {
+                    Some('\n' | '\r') | None => return false,
+                    Some(_) => {}
+                },
+                _ => {}
+            },
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                ';' | '&' | '|' | '<' | '>' | '(' | ')' | '\\' | '$' | '`' | '{' | '}' => return false,
+                _ => plain.push(c),
+            },
+        }
+    }
+    if quote.is_some() {
+        return false;
+    }
+    let mut words = plain.split_whitespace();
+    words.next() == Some("botblame") && words.next().is_some_and(|sub| PAUSE_SAFE.contains(&sub))
 }
 
 /// Deny reason if the call would touch pinned lines.
@@ -223,5 +274,57 @@ pub fn parse_event(name: &str) -> Result<Event> {
         "post-tool" => Ok(Event::PostTool),
         "stop" => Ok(Event::Stop),
         other => Err(anyhow!("unknown hook event {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed_while_paused as ok;
+
+    #[test]
+    fn plain_safe_commands_pass() {
+        for c in [
+            "botblame reply c7f3a1 \"switched to Result\"",
+            "  botblame  who src/a.rs:1-9 --json ",
+            "botblame why src/a.rs:3",
+            "botblame status",
+            "botblame since-last-turn --session s1",
+            "botblame reply a1 'use Result<T>; then `?`'",
+            "botblame reply a1 \"use Result<T>; & | done\"",
+            "botblame reply a1 \"say \\\"hi\\\"\"",
+        ] {
+            assert!(ok(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn other_subcommands_are_refused() {
+        for c in [
+            "botblame resume", "botblame pin a.rs", "botblame unpin x", "botblame clean --yes",
+            "botblame init --yes", "botblame pause", "botblame", "botblame whoami",
+            "botblame \"who\"", "botblame-evil status", "/usr/bin/botblame status",
+            "echo hi", "ls", "sed -i s/a/b/ f", "env botblame status", "X=1 botblame status",
+        ] {
+            assert!(!ok(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn shell_operators_are_refused() {
+        for c in [
+            "botblame status; rm -rf x", "botblame status && touch f", "botblame status || touch f",
+            "botblame status | tee f", "botblame status > f", "botblame status >> f",
+            "botblame status < f", "botblame status $(touch f)", "botblame status `touch f`",
+            "botblame status\ntouch f", "botblame status\r\ntouch f", "botblame status & touch f",
+            "botblame reply a \"$(touch f)\"", "botblame reply a \"`touch f`\"",
+            "botblame reply a \"x\"; touch f", "botblame reply a 'x'; touch f",
+            "botblame reply a \"x\ntouch f\"", "botblame reply a 'x\ntouch f'",
+            "botblame who $HOME", "botblame who ${HOME}", "botblame reply a \"$HOME\"",
+            r"botblame status \; touch f", "botblame status (touch f)", "botblame who {a,b}",
+            "botblame reply a \"unterminated", "botblame reply a 'unterminated",
+            "botblame reply a \"x\\\"; touch f", "botblame who a\0b",
+        ] {
+            assert!(!ok(c), "{c:?}");
+        }
     }
 }

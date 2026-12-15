@@ -21,9 +21,17 @@ if [ "$sessions" -ge 1 ]; then pass "status shows $sessions session(s) with reco
 # 2. src/comments.rs has agent lines with plausible turns, and `why` returns the prompt.
 echo; echo "== botblame blame src/comments.rs (first lines)"
 botblame blame src/comments.rs | head -5
-agent_line=$(botblame blame src/comments.rs | awk '$1=="agent"{print $3; exit}')
+# Lines edited before any prompt was seen (turn 0) have no prompt by design; `why` is
+# checked on the first agent line whose prompt is known, and the turn-0 count is reported.
+who_json=$(botblame who src/comments.rs --json)
+agent_line=$(printf '%s' "$who_json" | python3 -c 'import json,sys
+rows=[r for r in json.load(sys.stdin) if r["owner"]=="agent" and r.get("prompt_known")]
+print(rows[0]["line"] if rows else "")')
+turn0=$(printf '%s' "$who_json" | python3 -c 'import json,sys
+print(sum(1 for r in json.load(sys.stdin) if r["owner"]=="agent" and not r.get("prompt_known")))')
+echo "(src/comments.rs: $turn0 agent line(s) from before any prompt was seen, shown as turn 1 with an unknown prompt)"
 if [ -n "$agent_line" ]; then
-  pass "src/comments.rs has agent lines"
+  pass "src/comments.rs has agent lines with a known prompt"
   if botblame why "src/comments.rs:$agent_line" | grep -q "^Prompt:"; then pass "why returns the prompt for src/comments.rs:$agent_line"; else miss "why returned no prompt for src/comments.rs:$agent_line"; fi
 else
   miss "src/comments.rs has no agent lines"

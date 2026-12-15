@@ -1,6 +1,6 @@
 //! Agent-facing queries: who wrote what, why, and what the human changed.
 
-use crate::blame::{BlameLine, Owner, blame_buffer, owner_label};
+use crate::blame::{BlameLine, Owner, UNKNOWN_PROMPT, blame_buffer, owner_label, shown_turn};
 use crate::comments::{self, ThreadEntry};
 use crate::editrange::Range;
 use crate::pins;
@@ -21,7 +21,7 @@ fn owner_json(l: &BlameLine) -> Value {
         Owner::Preexisting { commit } => json!({ "line": l.line, "owner": "old", "commit": commit }),
         Owner::Agent { session, turn, commit, orig_line } => json!({
             "line": l.line, "owner": "agent", "session": session, "turn": turn,
-            "commit": commit, "orig_line": orig_line }),
+            "commit": commit, "orig_line": orig_line, "prompt_known": *turn > 0 }),
     }
 }
 
@@ -117,7 +117,11 @@ pub fn why(store: &Store, rel: &str, line: u32, json_out: bool) -> Result<String
     }
     let mut out = format!("{rel}:{line} — ");
     match w.owner["owner"].as_str() {
-        Some("agent") => out.push_str(&format!("written by the agent (turn {})", w.owner["turn"])),
+        Some("agent") => {
+            let turn = w.owner["turn"].as_u64().unwrap_or(0) as u32;
+            let note = if turn == 0 { format!(" · {UNKNOWN_PROMPT}") } else { String::new() };
+            out.push_str(&format!("written by the agent (turn {}{note})", shown_turn(turn)));
+        }
         Some("human") => out.push_str("written by the human (intentional; don't change it unless asked)"),
         Some("uncommitted") => out.push_str("unsaved or not yet snapshotted: the human's"),
         _ => out.push_str(&format!("older code from the repository history ({})", w.summary.as_deref().unwrap_or("?"))),
@@ -192,6 +196,18 @@ pub fn human_changes_since(store: &Store, base: &str) -> Result<Vec<FileDiff>> {
 
 fn human_changes_with_index(store: &Store, base: &str, index: &str) -> Result<Vec<FileDiff>> {
     let env = [("GIT_INDEX_FILE", index)];
+    let names = store.git.run(&["diff", "--name-only", "-z", base], None, &env)?;
+    // Files the agent created are in the chain but untracked, so `git diff`
+    // would call them deleted. Register the ones that exist on disk in the
+    // scratch index (intent-to-add) so they are compared like any other file.
+    let existing: Vec<u8> = String::from_utf8_lossy(&names)
+        .split('\0')
+        .filter(|n| !n.is_empty() && store.root.join(n).is_file())
+        .flat_map(|n| n.bytes().chain([0]))
+        .collect();
+    if !existing.is_empty() {
+        store.git.run(&["add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(&existing), &env)?;
+    }
     let names = store.git.run(&["diff", "--name-only", "-z", base], None, &env)?;
     let mut out = Vec::new();
     for name in String::from_utf8_lossy(&names).split('\0').filter(|n| !n.is_empty()) {

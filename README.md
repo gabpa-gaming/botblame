@@ -142,11 +142,11 @@ All git work goes through the `git` CLI with a private index (`.git/botblame/ind
 ## Known limits
 
 - Edits that don't go through Claude Code's Edit, Write, MultiEdit or Bash tools (other editors, other tools, MCP servers that write files) are seen as yours.
-- Pins can't be enforced against Bash commands (their effect is unknowable beforehand); while paused, Bash is denied except `botblame …` commands.
+- Pins can't be enforced against Bash commands (their effect is unknowable beforehand); while paused, Bash is denied except a single plain `botblame reply|who|why|status|since-last-turn …` command. Anything with `;`, `&`, `|`, `<`, `>`, `(`, `)`, `$`, backticks, backslashes or newlines outside quotes (or `$`, backticks or newlines inside double quotes) is denied, so `botblame resume && …` and `$(…)` can't sneak through.
 - Anchors (comments, threads, pins) are content-based. If the anchored text is rewritten, the item goes **stale**: `status` lists it, the editor shows nothing for it, and it never denies an edit.
 - If you commit after botblame started, lines you committed since in files the chain hasn't touched again show as uncommitted rather than old.
 - Gitignored files are not tracked.
-- Linked git worktrees: `.git/botblame/` is per worktree but `refs/botblame/live` lives in the shared ref store, so two worktrees of one repo would interleave a single chain. Use one worktree per repo for now.
+- Linked git worktrees share one store (`<common git dir>/botblame/`, the same place `refs/botblame/live` lives), so sessions, threads and pins are visible from every worktree. They also share one snapshot chain, whose tree is a single tree: in a worktree on a different branch, `since-last-turn` can list differences that come from the other worktree's files.
 - Claude Code's transcript format may change; hover then falls back to the prompt only.
 
 ## Tests
